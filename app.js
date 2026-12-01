@@ -18,7 +18,9 @@ const KEYS = {
   plan: "bookkeeping-allocation",
   checks: "bookkeeping-checks",
   stocks: "bookkeeping-stocks",
-  settings: "bookkeeping-settings"
+  settings: "bookkeeping-settings",
+  ledgers: "bookkeeping-ledgers",
+  ledgerItems: "bookkeeping-ledger-items"
 };
 
 const CATEGORIES = {
@@ -96,6 +98,11 @@ function catInfo(name) {
   }
   return { name, icon: CAT_ICONS[name] || "eye", color: CAT_COLORS[name] || "#b9b2a3" };
 }
+
+// 算盤（資金確認計算機）
+ICONS.abacus = `<rect class="f" x="6" y="7" width="36" height="34" rx="4"/><path d="M6 17 H42 M6 27 H42 M6 37 H42"/><circle class="k n" cx="15" cy="17" r="3"/><circle class="k n" cx="22" cy="17" r="3"/><circle class="k n" cx="33" cy="27" r="3"/><circle class="k n" cx="13" cy="37" r="3"/><circle class="k n" cx="27" cy="37" r="3"/>`;
+// 旅行箱（分帳本）
+ICONS.luggage = `<path d="M18 12 V7 H30 V12"/><rect class="f" x="9" y="12" width="30" height="27" rx="5"/><path d="M17 12 V39 M31 12 V39"/><circle class="k" cx="15" cy="42" r="2.5"/><circle class="k" cx="33" cy="42" r="2.5"/>`;
 
 // 齒輪（設定）
 ICONS.gear = [0, 45, 90, 135, 180, 225, 270, 315].map(a => `<rect class="f" x="20.5" y="4" width="7" height="9" rx="1.5" transform="rotate(${a} 24 24)"/>`).join("")
@@ -176,8 +183,10 @@ let wishlist = load(KEYS.wishlist, []);
 let plan = load(KEYS.plan, []);
 let checks = load(KEYS.checks, []);   // 資金確認紀錄
 let stocks = load(KEYS.stocks, []);   // 股票
+let ledgers = load(KEYS.ledgers, []);          // 分帳本
+let ledgerItems = load(KEYS.ledgerItems, []);  // 分帳本裡的花費和還款
 // App 設定：資金確認日、交割帳戶、手續費折扣（會跟著雲端同步）
-const DEFAULT_SETTINGS = { checkDays: [5, 17], stockAccountId: null, feeDiscount: 1 };
+const DEFAULT_SETTINGS = { checkDays: [5, 17], stockAccountId: null, feeDiscount: 1, applePayAccountId: null, cardMap: {}, merchantMap: {} };
 let appSettings = Object.assign({}, DEFAULT_SETTINGS, load(KEYS.settings, {}));
 
 function persist() {
@@ -189,6 +198,8 @@ function persist() {
   save(KEYS.checks, checks);
   save(KEYS.stocks, stocks);
   save(KEYS.settings, appSettings);
+  save(KEYS.ledgers, ledgers);
+  save(KEYS.ledgerItems, ledgerItems);
   markDirty();      // 記下哪些資料要上傳到雲端
   scheduleSync();   // 資料有變動 → 稍後自動同步到 Google 試算表
 }
@@ -201,7 +212,8 @@ const ui = {
   reportMonth: todayStr().slice(0, 7), // 報表的月份
   filterType: "all",
   filterAccount: "all",
-  stockReorder: false
+  stockReorder: false,
+  ledger: null                 // 正在看的分帳本 id（null = 我的記帳本）
 };
 
 // ========== 3. 工具 ==========
@@ -366,11 +378,16 @@ function allocatedThisMonth() {
 
 // ========== 5. 畫面 ==========
 function render() {
-  $("page-title").textContent = TITLES[ui.tab];
+  const led = ui.ledger ? findLedger(ui.ledger) : null;
+  if (!led) ui.ledger = null;
+  document.body.classList.toggle("in-ledger", !!led);
+  const chip = $("ledger-chip");
+  if (chip) chip.innerHTML = ledgerChipHtml();
+  $("page-title").textContent = led ? led.name : TITLES[ui.tab];
   const views = { home: viewHome, records: viewRecords, accounts: viewAccounts, plan: viewPlan, stocks: viewStocks, settings: viewSettings };
-  $("view").innerHTML = views[ui.tab]();
+  $("view").innerHTML = led ? viewLedger(led) : views[ui.tab]();
   document.querySelectorAll(".tabbar button").forEach(b => {
-    const on = b.dataset.tab === ui.tab;
+    const on = !led && b.dataset.tab === ui.tab;
     b.classList.toggle("active", on);
     if (on) b.setAttribute("aria-current", "page"); else b.removeAttribute("aria-current");
   });
@@ -400,7 +417,7 @@ function txRow(t) {
   const note = t.note && !(isTr && t.alloc && t.note === "資金分配") ? " · " + esc(t.note) : "";
   return `<button class="row" data-action="edit-tx" data-id="${t.id}">
     <span class="badge" style="background:${color}">${icon(iconName)}</span>
-    <span class="row-main"><b>${esc(title)}</b><small>${esc(detail)}${note}</small></span>
+    <span class="row-main"><b>${esc(title)}${t.pending ? ` <span class="pill pill-soon">待確認</span>` : ""}${t.applePay ? ` <span class="tag">Apple Pay</span>` : ""}${t.ledgerId ? ` <span class="tag">分帳</span>` : ""}</b><small>${esc(detail)}${note}</small></span>
     <span class="amt num ${cls}">${sign}${money(t.amount)}</span>
   </button>`;
 }
@@ -446,6 +463,7 @@ function viewHome() {
   </section>`;
 
   h += viewReminders();
+  h += viewLedgerHome();
   h += viewWeek();
 
   const recent = sortedTx(transactions).slice(0, 5);
@@ -461,6 +479,8 @@ function viewHome() {
 function reminderItems() {
   const items = [];
   const cp = checkPeriod();
+  const pend = transactions.filter(t => t.pending).sort((a, b) => (a.date + (a.time || "")).localeCompare(b.date + (b.time || "")));
+  if (pend.length) items.push({ kind: "applepay", n: pend.length, first: pend[0] });
   if (accounts.length && !checkDone(cp)) items.push({ kind: "check", period: cp });
   for (const a of stockAlerts()) items.push({ kind: "stock", st: a.st, q: a.q, side: a.kind, price: a.price });
   for (const r of recurring) {
@@ -481,6 +501,15 @@ function viewReminders() {
   const items = reminderItems();
   if (!items.length) return "";
   const rows = items.map(it => {
+    if (it.kind === "applepay") {
+      return `<button class="row remind is-due" data-action="edit-tx" data-id="${it.first.id}">
+        <span class="row-main">
+          <b>Apple Pay 待確認 <span class="pill pill-soon">${it.n} 筆</span></b>
+          <small>${esc(it.first.note || "")} ${money(it.first.amount)}${it.n > 1 ? `，還有 ${it.n - 1} 筆` : ""} · 確認分類和帳戶</small>
+        </span>
+        <span class="btn-sm primary">確認 ›</span>
+      </button>`;
+    }
     if (it.kind === "stock") {
       return `<div class="row remind is-due">
         <span class="row-main">
@@ -562,11 +591,11 @@ function viewRecords() {
   const accFilter = ui.filterAccount === "all" ? null : Number(ui.filterAccount);
   const list = sortedTx(transactions.filter(t =>
     t.date.slice(0, 7) === ui.month &&
-    (ui.filterType === "all" || t.type === ui.filterType) &&
+    (ui.filterType === "all" || (ui.filterType === "pending" ? t.pending : t.type === ui.filterType)) &&
     (accFilter === null || t.accountId === accFilter || t.toAccountId === accFilter)
   ));
 
-  const typeOptions = [["all", "全部類型"], ["expense", "支出"], ["income", "收入"], ["transfer", "轉帳"], ["trade", "股票買賣"]]
+  const typeOptions = [["all", "全部類型"], ["expense", "支出"], ["income", "收入"], ["transfer", "轉帳"], ["trade", "股票買賣"], ["pending", "待確認"]]
     .map(([v, l]) => `<option value="${v}" ${ui.filterType === v ? "selected" : ""}>${l}</option>`).join("");
   const accOptions = accounts
     .map(a => `<option value="${a.id}" ${String(ui.filterAccount) === String(a.id) ? "selected" : ""}>${esc(a.bank)}</option>`).join("");
@@ -716,6 +745,64 @@ function notifyHint() {
     <button class="btn-secondary" data-action="tab" data-tab="settings">前往通知設定</button>`;
 }
 
+// ---------- Apple Pay 自動記帳設定 ----------
+function viewApplePaySettings() {
+  const ready = syncEnabled();
+  const knownCards = Object.entries(appSettings.cardMap || {}).filter(([c]) => c);
+  const pend = transactions.filter(t => t.pending).length;
+  return `<section class="card" id="applepay-card">
+    <div class="sec-head"><h2>Apple Pay 自動記帳</h2>${ready ? (pend ? `<span class="pill pill-soon">${pend} 筆待確認</span>` : `<span class="pill">iPhone 捷徑</span>`) : `<span class="pill pill-due">要先設定同步</span>`}</div>
+    <p class="small muted">用 Apple Pay 付款時，iPhone 的「捷徑」會自動把金額、商店、卡片送到記帳本，記成一筆「待確認」的支出。分類依商店自動判斷，你確認過一次，同一家店、同一張卡之後就會自動用你選的。需要 iOS 17 以上。</p>
+    ${ready ? `
+      ${field("認不出卡片時，記到這個帳戶", `<select id="ap-default">${[...banks(), ...cards()].map(a => `<option value="${a.id}" ${a.id === appSettings.applePayAccountId ? "selected" : ""}>${esc(a.bank)}${a.kind === "card" ? "（信用卡）" : ""}</option>`).join("")}</select>`)}
+      ${knownCards.length ? `<div class="card inset"><b class="small">已記住的卡片</b>${knownCards.map(([c, id]) => `<div class="kv"><span>${esc(c)}</span><span class="muted">→ ${esc(accountName(id))}</span></div>`).join("")}</div>` : ""}
+      <div class="btn-grid">
+        <button class="btn-secondary" data-action="ap-test">測試連線</button>
+        <button class="btn-secondary" data-action="ap-copy-url">複製同步網址</button>
+      </div>
+      <p class="small muted" id="ap-msg"></p>
+      <details class="guide">
+        <summary>iPhone 捷徑設定步驟（只要做一次）</summary>
+        <ol class="guide-steps">
+          <li>打開 iPhone 的「<b>捷徑</b>」App → 下方「<b>自動化</b>」→ 右上角「<b>＋</b>」。</li>
+          <li>選「<b>交易</b>」。「卡片」勾選你用 Apple Pay 的卡，其他保持預設，選「<b>立即執行</b>」，按「下一步」。</li>
+          <li>選「<b>新增空白自動化</b>」，搜尋並加入動作「<b>取得 URL 內容</b>」。</li>
+          <li>網址欄貼上同步網址（按上面「複製同步網址」）。點「顯示更多」：<b>方法</b>選「POST」，<b>請求本文</b>選「JSON」。</li>
+          <li>按「新增新欄位 → 文字」，加入下面 5 個欄位（左邊是名稱，右邊是值）：
+            <div class="field-table">
+              <code>token</code><span>你的同步密碼</span>
+              <code>action</code><span><code>applepay</code></span>
+              <code>amount</code><span>點右邊選變數「<b>購物交易</b>」→「<b>金額</b>」</span>
+              <code>merchant</code><span>「購物交易」→「<b>商家</b>」</span>
+              <code>card</code><span>「購物交易」→「<b>卡片或票卡</b>」</span>
+            </div>
+          </li>
+          <li>按「完成」。之後用 Apple Pay 付款，打開記帳本就會看到「Apple Pay 待確認」。</li>
+        </ol>
+        <p class="small muted">想付款後馬上看到結果：在「取得 URL 內容」下面再加「取得字典值」（鍵輸入 <code>message</code>），再加「顯示通知」顯示它。iOS 版本不同，選項名稱可能有一點差異。</p>
+      </details>` : `<button class="btn-primary" data-action="sync-settings">設定雲端同步</button>`}
+  </section>`;
+}
+
+async function applePayTest() {
+  const msg = $("ap-msg");
+  msg.textContent = "測試中…";
+  try {
+    const res = await postToSheet({ action: "applepay", dryRun: true, amount: "NT$120.00", merchant: "STARBUCKS 星巴克", card: "測試卡片" }, 7);
+    msg.textContent = `連線成功！範例：星巴克 NT$ ${res.amount} 會記成「${res.category}」，帳戶「${res.account}」。`;
+  } catch (e) {
+    msg.textContent = e.message;
+  }
+}
+
+function copyText(text, okMsg) {
+  try {
+    navigator.clipboard.writeText(text).then(() => toast(okMsg), () => toast("無法複製，請到同步設定裡長按網址複製"));
+  } catch (e) {
+    toast("無法複製，請到同步設定裡長按網址複製");
+  }
+}
+
 // ---------- 通知設定 ----------
 function notifyStatus() {
   let standalone = false, ios = false;
@@ -860,6 +947,7 @@ function viewReports() {
 // ---- 5-6 設定 ----
 function viewSettings() {
   let h = viewNotifySettings();
+  h += viewApplePaySettings();
   h += syncCard();
   h += `<section class="card">${syncGuide(!syncEnabled())}</section>`;
 
@@ -1052,7 +1140,9 @@ function openTxForm(tx, preset = {}) {
   }, preset);
   let type = t.type;
 
-  openSheet(tx ? "編輯紀錄" : "記一筆", `<form id="tx-form" novalidate>
+  openSheet(tx ? (tx.pending ? "確認 Apple Pay 消費" : "編輯紀錄") : "記一筆", `<form id="tx-form" novalidate>
+    ${tx && tx.applePay ? `<p class="small muted">Apple Pay · ${esc(tx.merchant || tx.note || "")}${tx.card ? " · " + esc(tx.card) : ""} · ${tx.date.slice(5).replace("-", "/")} ${esc(tx.time || "")}</p>` : ""}
+    ${tx && tx.pending ? `<p class="small">分類和帳戶是自動判斷的，確認沒問題按「確認」。改過的話，下次同一家店、同一張卡會自動用你選的。</p>` : ""}
     <div class="seg" role="group" aria-label="類型">
       ${[["expense", "支出"], ["income", "收入"], ["transfer", "轉帳"]].map(([v, l]) =>
         `<button type="button" data-type="${v}" aria-pressed="${v === type}">${l}</button>`).join("")}
@@ -1105,6 +1195,7 @@ function openTxForm(tx, preset = {}) {
     };
   });
 
+  if (tx && tx.pending) $("tx-form").querySelector("[data-save]").textContent = "確認";
   if (tx) {
     armDelete($("f-del"), () => {
       transactions = transactions.filter(x => x.id !== tx.id && x.feeOf !== tx.id);   // 連同手續費一起刪
@@ -1130,6 +1221,13 @@ function openTxForm(tx, preset = {}) {
       data.category = $("f-cat").value;
     }
 
+    // Apple Pay：保留來源資訊；確認後不再是「待確認」，並記住這家店的分類、這張卡的帳戶
+    if (tx && tx.applePay) {
+      Object.assign(data, { applePay: true, merchant: tx.merchant || tx.note, card: tx.card || "", time: tx.time || "" });
+      if (type === "expense" && data.merchant) appSettings.merchantMap = Object.assign({}, appSettings.merchantMap, { [data.merchant]: data.category });
+      if (data.card) appSettings.cardMap = Object.assign({}, appSettings.cardMap, { [data.card]: data.accountId });
+    }
+
     if (tx) transactions[transactions.findIndex(x => x.id === tx.id)] = data;
     else transactions.push(data);
 
@@ -1145,7 +1243,12 @@ function openTxForm(tx, preset = {}) {
     } else if (oldFee) {
       transactions = transactions.filter(x => x !== oldFee);
     }
-    afterChange(tx ? "已更新" : "已記下");
+    afterChange(tx ? (tx.pending ? "已確認" : "已更新") : "已記下");
+    // 還有其他待確認的 Apple Pay，接著打開下一筆
+    if (tx && tx.pending) {
+      const next = transactions.find(x => x.pending);
+      if (next) setTimeout(() => openTxForm(next), 250);
+    }
 
     // 新的收入：詢問要不要做資金分配
     if (!tx && type === "income" && plan.length) {
@@ -1716,7 +1819,7 @@ function exportCsv() {
 }
 
 function backup() {
-  const data = { app: "bookkeeping", version: 2, exportedAt: new Date().toISOString(), accounts, transactions, recurring, wishlist, plan, checks, stocks, settings: appSettings };
+  const data = { app: "bookkeeping", version: 2, exportedAt: new Date().toISOString(), accounts, transactions, recurring, wishlist, plan, checks, stocks, ledgers, ledgerItems, settings: appSettings };
   download(`記帳備份-${todayStr()}.json`, JSON.stringify(data, null, 2), "application/json");
 }
 
@@ -1740,6 +1843,9 @@ function restoreFrom(file) {
     plan = d.plan || [];
     checks = d.checks || [];
     stocks = d.stocks || [];
+    ledgers = d.ledgers || [];
+    ledgerItems = d.ledgerItems || [];
+    ui.ledger = null;
     appSettings = Object.assign({}, DEFAULT_SETTINGS, d.settings || {});
     persist();
     render();
@@ -1750,7 +1856,7 @@ function restoreFrom(file) {
 
 async function clearAll() {
   const sheetNote = syncEnabled() && dataBase !== null ? "已連結雲端同步，手機和電腦上的資料會一起刪除。" : "";
-  const ok = await askConfirm(`這會刪除所有帳戶、紀錄、固定支出、存錢筒、資金確認和股票，而且無法復原。${sheetNote}建議先備份。確定要清除嗎？`, "全部清除", true);
+  const ok = await askConfirm(`這會刪除所有帳戶、紀錄、固定支出、存錢筒、資金確認、股票和分帳本，而且無法復原。${sheetNote}建議先備份。確定要清除嗎？`, "全部清除", true);
   if (!ok) return;
   accounts = [];
   transactions = [];
@@ -1759,6 +1865,9 @@ async function clearAll() {
   plan = [];
   checks = [];
   stocks = [];
+  ledgers = [];
+  ledgerItems = [];
+  ui.ledger = null;
   appSettings = Object.assign({}, DEFAULT_SETTINGS);
   persist();
   render();
@@ -1922,9 +2031,11 @@ function openCheckForm() {
         const book = bookValue(a);
         return `<div class="check-row" data-id="${a.id}" data-book="${book}">
           <span class="check-name"><span class="dot" style="background:${a.color}"></span><b>${esc(a.bank)}</b>
-            <small class="muted">${a.kind === "card" ? "信用卡待繳" : "記帳本"} ${money(book)}</small></span>
+            <small class="muted">${a.kind === "card" ? "信用卡待繳" : "記帳本"} ${money(book)}</small>
+            <button type="button" class="calc-btn" data-calc="${a.id}">${icon("abacus")} 計算機</button></span>
           <input class="c-actual" type="number" inputmode="decimal" step="any" value="${book}" aria-label="${esc(a.bank)} 實際金額">
           <small class="c-diff muted">相符</small>
+          <div class="calc" hidden></div>
         </div>`;
       }).join("")}
     </div>
@@ -1952,6 +2063,9 @@ function openCheckForm() {
     $("c-total").textContent = money(total);
   }
   document.querySelectorAll("#check-form .c-actual").forEach(inp => { inp.oninput = update; });
+  document.querySelectorAll("#check-form .calc-btn").forEach(btn => {
+    btn.onclick = () => toggleCalc(btn.closest(".check-row"), update);
+  });
   update();
 
   bindSave("check-form", () => {
@@ -1963,7 +2077,10 @@ function openCheckForm() {
       const a = findAccount(Number(r.dataset.id));
       const book = Number(r.dataset.book);
       const actual = Number(r.querySelector(".c-actual").value);
-      return { accountId: a.id, name: a.bank, kind: a.kind, book, actual, diff: Math.round((actual - book) * 100) / 100 };
+      const item = { accountId: a.id, name: a.bank, kind: a.kind, book, actual, diff: Math.round((actual - book) * 100) / 100 };
+      const calc = r.calcData && calcUsed(r.calcData) ? r.calcData : null;
+      if (calc) item.calc = { base: calc.base, lines: calc.lines.filter(l => l.amount !== "").map(l => ({ sign: l.sign, amount: Number(l.amount), note: l.note })) };
+      return item;
     });
 
     let n = 0;
@@ -1986,6 +2103,107 @@ function openCheckForm() {
   });
 }
 
+// ---- 資金確認的計算機：起始金額，一筆一筆加減，算出實際金額 ----
+// 例：銀行 App 顯示 30,000，但信用卡刷的還沒扣、別人轉來的還沒到 → 逐筆加減
+function calcUsed(c) { return c.base !== "" || c.lines.some(l => l.amount !== ""); }
+function calcTotal(c) {
+  let t = Number(c.base) || 0;
+  for (const l of c.lines) { const v = Number(l.amount) || 0; t += l.sign === "-" ? -v : v; }
+  return Math.round(t * 100) / 100;
+}
+
+// 信用卡：記帳本裡「還沒出帳」的刷卡（上次結帳日之後）
+function unbilledItems(card) {
+  const last = cardInfo(card).last;
+  return sortedTx(transactions.filter(t => t.type === "expense" && t.accountId === card.id && t.date > last)).reverse();
+}
+
+function toggleCalc(row, update) {
+  const box = row.querySelector(".calc");
+  if (!box.hidden) { box.hidden = true; return; }
+  const a = findAccount(Number(row.dataset.id));
+  if (!row.calcData) row.calcData = { base: "", lines: [{ sign: a.kind === "card" ? "+" : "-", amount: "", note: "" }] };
+  box.hidden = false;
+  drawCalc(row, a, update);
+  const first = box.querySelector(".k-base");
+  if (first) first.focus();
+}
+
+function drawCalc(row, a, update) {
+  const c = row.calcData;
+  const box = row.querySelector(".calc");
+  const isCard = a.kind === "card";
+  const unbilled = isCard ? unbilledItems(a) : [];
+  box.innerHTML = `
+    <p class="small muted">${isCard
+      ? "從信用卡 App 的「已出帳／已入帳」金額開始，把還沒出帳的刷卡一筆一筆加上去。"
+      : "從銀行 App 顯示的餘額開始，把還沒扣款的（例如信用卡、預約轉帳）一筆一筆減掉，還沒入帳的加上去。"}</p>
+    <label class="calc-line calc-base"><span>${isCard ? "已出帳金額" : "銀行 App 餘額"}</span>
+      <input class="k-base num" type="number" inputmode="decimal" step="any" value="${esc(c.base)}" placeholder="0"></label>
+    ${c.lines.map((l, i) => `<div class="calc-line" data-i="${i}">
+      <button type="button" class="k-sign ${l.sign === "-" ? "minus" : "plus"}" aria-label="切換加或減">${l.sign === "-" ? "−" : "＋"}</button>
+      <input class="k-amt num" type="number" inputmode="decimal" step="any" min="0" value="${esc(l.amount)}" placeholder="金額">
+      <input class="k-note" type="text" maxlength="30" value="${esc(l.note)}" placeholder="備註（選填）">
+      <button type="button" class="k-del" aria-label="刪除這一行">✕</button>
+    </div>`).join("")}
+    <div class="calc-tools">
+      <button type="button" class="btn-sm k-add-plus">＋ 加一筆</button>
+      <button type="button" class="btn-sm k-add-minus">− 減一筆</button>
+      ${unbilled.length ? `<button type="button" class="btn-sm k-import">帶入未出帳刷卡（${unbilled.length} 筆）</button>` : ""}
+    </div>
+    <div class="calc-total"><span>計算結果</span><b class="num k-total"></b></div>
+    <div class="calc-tools end">
+      <button type="button" class="btn-sm k-clear">清除</button>
+      <button type="button" class="btn-sm primary k-done">收起</button>
+    </div>`;
+
+  const input = row.querySelector(".c-actual");
+  function apply() {
+    box.querySelector(".k-total").textContent = money(calcTotal(c));
+    if (calcUsed(c)) { input.value = calcTotal(c); update(); }
+  }
+  function redraw(focusLast) {
+    drawCalc(row, a, update);
+    if (focusLast) { const amts = box.querySelectorAll(".k-amt"); if (amts.length) amts[amts.length - 1].focus(); }
+  }
+  box.querySelector(".k-base").oninput = e => { c.base = e.target.value; apply(); };
+  box.querySelectorAll(".calc-line[data-i]").forEach(el => {
+    const l = c.lines[Number(el.dataset.i)];
+    el.querySelector(".k-amt").oninput = e => { l.amount = e.target.value; apply(); };
+    el.querySelector(".k-note").oninput = e => { l.note = e.target.value; };
+    el.querySelector(".k-sign").onclick = () => { l.sign = l.sign === "-" ? "+" : "-"; redraw(); apply(); };
+    el.querySelector(".k-del").onclick = () => { c.lines.splice(Number(el.dataset.i), 1); redraw(); apply(); };
+  });
+  box.querySelector(".k-add-plus").onclick = () => { c.lines.push({ sign: "+", amount: "", note: "" }); redraw(true); };
+  box.querySelector(".k-add-minus").onclick = () => { c.lines.push({ sign: "-", amount: "", note: "" }); redraw(true); };
+  const imp = box.querySelector(".k-import");
+  if (imp) imp.onclick = () => {
+    c.lines = c.lines.filter(l => l.amount !== "");
+    for (const t of unbilled) c.lines.push({ sign: "+", amount: String(t.amount), note: `${md(t.date)} ${t.note || t.category}`.slice(0, 30) });
+    redraw(); apply();
+  };
+  box.querySelector(".k-clear").onclick = () => {
+    row.calcData = { base: "", lines: [{ sign: isCard ? "+" : "-", amount: "", note: "" }] };
+    input.value = row.dataset.book; update();
+    drawCalc(row, a, update);
+  };
+  box.querySelector(".k-done").onclick = () => { box.hidden = true; };
+  // 計算機裡按 Enter 不要直接完成確認；在金額欄按 Enter → 再加一筆
+  box.querySelectorAll("input").forEach(inp => inp.addEventListener("keydown", e => {
+    if (e.key !== "Enter") return;
+    e.preventDefault(); e.stopPropagation();
+    if (inp.classList.contains("k-amt")) { const l = c.lines[c.lines.length - 1]; c.lines.push({ sign: l ? l.sign : "-", amount: "", note: "" }); redraw(true); }
+  }));
+  box.querySelector(".k-total").textContent = money(calcTotal(c));
+}
+
+function calcSummaryHtml(c) {
+  return `<div class="calc-sum small muted">
+    <span>起始 ${money(c.base || 0)}</span>
+    ${c.lines.map(l => `<span>${l.sign === "-" ? "−" : "＋"} ${money(l.amount)}${l.note ? " " + esc(l.note) : ""}</span>`).join("")}
+  </div>`;
+}
+
 function openCheckDetail(c) {
   const s = checkSummary(c);
   openSheet(`資金確認 ${md(c.period)}`, `<div class="stack">
@@ -1994,7 +2212,7 @@ function openCheckDetail(c) {
       ${c.items.map(i => `<div class="kv">
         <span>${esc(i.name)}${i.kind === "card" ? ` <small class="muted">待繳</small>` : ""}</span>
         <span class="num">${money(i.actual)} ${i.diff === 0 ? `<small class="muted">相符</small>` : `<small class="expense">${i.diff > 0 ? "+" : ""}${money(i.diff)}</small>`}</span>
-      </div>`).join("")}
+      </div>${i.calc ? calcSummaryHtml(i.calc) : ""}`).join("")}
     </div>
     <p class="small muted">刪除這次確認不會刪除當時補的調整紀錄，調整紀錄可以到「明細」個別刪除。</p>
     <div class="form-actions">
@@ -2643,6 +2861,568 @@ function openTradeForm(st, tx, side) {
   });
 }
 
+// ========== 7-4. 分帳本（出國旅行、和朋友分帳） ==========
+// ledgers：分帳本 { id, name, currency, rate, members:[{id,name}], archived, created }
+//   members[0] 一定是「我」
+// ledgerItems：分帳本裡的每一筆
+//   花費 { id, ledgerId, kind:"exp", date, title, amount, payerId, split:"equal"|"custom",
+//          members:[平分的人], shares:{ 成員: 金額 }（自訂時）, note, txId（記到我的記帳本的那筆） }
+//   還款 { id, ledgerId, kind:"pay", date, fromId, toId, amount, note, txId }
+const CURRENCIES = [
+  ["TWD", "新台幣"], ["JPY", "日圓"], ["KRW", "韓元"], ["USD", "美元"], ["EUR", "歐元"], ["THB", "泰銖"],
+  ["CNY", "人民幣"], ["HKD", "港幣"], ["SGD", "新加坡幣"], ["MYR", "馬來西亞令吉"], ["VND", "越南盾"],
+  ["PHP", "菲律賓披索"], ["GBP", "英鎊"], ["AUD", "澳幣"], ["CAD", "加幣"], ["NZD", "紐西蘭幣"], ["CHF", "瑞士法郎"]
+];
+const NO_DECIMAL = ["TWD", "JPY", "KRW", "VND"];
+
+function findLedger(id) { return ledgers.find(l => l.id === id); }
+function ledgerOf(id) { return ledgerItems.filter(x => x.ledgerId === id); }
+function curDec(led) { return NO_DECIMAL.includes(led.currency) ? 0 : 2; }
+function curRound(led, n) { const f = Math.pow(10, curDec(led)); return Math.round(n * f) / f; }
+function curMoney(led, n) {
+  if (led.currency === "TWD") return money(n);
+  const d = curDec(led);
+  const v = curRound(led, n);
+  return (v < 0 ? "−" : "") + led.currency + " " + Math.abs(v).toLocaleString("zh-TW", { minimumFractionDigits: d, maximumFractionDigits: d });
+}
+function toTwd(led, n) { return led.currency === "TWD" ? Math.round(n) : Math.round(n * (Number(led.rate) || 0)); }
+function twdHint(led, n) { return led.currency !== "TWD" && Number(led.rate) > 0 ? `≈ ${money(toTwd(led, n))}` : ""; }
+function memberName(led, mid) {
+  const m = led.members.find(x => x.id === mid);
+  return m ? m.name : "（已移除）";
+}
+function meId(led) { return led.members[0].id; }
+
+// 每一筆花費，每個人該分攤多少（平分時，除不盡的零頭依序分給前面的人，總和一定等於金額）
+function sharesOf(led, it) {
+  const out = {};
+  if (it.split === "custom") {
+    for (const k of Object.keys(it.shares || {})) if (Number(it.shares[k])) out[k] = Number(it.shares[k]);
+    return out;
+  }
+  const who = led.members.map(m => m.id).filter(id => (it.members || []).includes(id));
+  if (!who.length) return out;
+  const f = Math.pow(10, curDec(led));
+  const units = Math.round(it.amount * f);
+  const base = Math.floor(units / who.length);
+  let rest = units - base * who.length;
+  for (const id of who) { out[id] = (base + (rest > 0 ? 1 : 0)) / f; if (rest > 0) rest--; }
+  return out;
+}
+
+// 結算：每個人 付出 − 分攤（＋ 已還給別人的 − 收到的還款）；正數＝別人要還他
+function ledgerBalances(led) {
+  const f = Math.pow(10, curDec(led));
+  const net = {};
+  for (const m of led.members) net[m.id] = 0;
+  for (const it of ledgerOf(led.id)) {
+    if (it.kind === "pay") {
+      net[it.fromId] = (net[it.fromId] || 0) + Math.round(it.amount * f);
+      net[it.toId] = (net[it.toId] || 0) - Math.round(it.amount * f);
+      continue;
+    }
+    net[it.payerId] = (net[it.payerId] || 0) + Math.round(it.amount * f);
+    const sh = sharesOf(led, it);
+    for (const k of Object.keys(sh)) net[k] = (net[k] || 0) - Math.round(sh[k] * f);
+  }
+  const out = {};
+  for (const k of Object.keys(net)) out[k] = net[k] / f;
+  return out;
+}
+
+// 最少轉帳次數的還款建議：欠最多的先還給被欠最多的
+function settleSuggestions(led) {
+  const f = Math.pow(10, curDec(led));
+  const bal = ledgerBalances(led);
+  const pos = [], neg = [];
+  for (const k of Object.keys(bal)) {
+    const u = Math.round(bal[k] * f);
+    if (u > 0) pos.push({ id: k, u }); else if (u < 0) neg.push({ id: k, u: -u });
+  }
+  const out = [];
+  while (pos.length && neg.length) {
+    pos.sort((a, b) => b.u - a.u); neg.sort((a, b) => b.u - a.u);
+    const p = pos[0], n = neg[0];
+    const u = Math.min(p.u, n.u);
+    out.push({ fromId: n.id, toId: p.id, amount: u / f });
+    p.u -= u; n.u -= u;
+    if (!p.u) pos.shift();
+    if (!n.u) neg.shift();
+  }
+  return out;
+}
+
+function ledgerTotals(led) {
+  const items = ledgerOf(led.id).filter(x => x.kind === "exp");
+  const total = items.reduce((s, x) => s + x.amount, 0);
+  const me = meId(led);
+  const mine = items.reduce((s, x) => s + (sharesOf(led, x)[me] || 0), 0);
+  return { total, mine, n: items.length };
+}
+
+// ---- 畫面 ----
+function ledgerChipHtml() {
+  const led = ui.ledger && findLedger(ui.ledger);
+  return `${icon(led ? "luggage" : "book")}<span>${led ? "分帳本" : "記帳本"}</span><i aria-hidden="true">▾</i>`;
+}
+
+function viewLedgerHome() {
+  const list = ledgers.filter(l => !l.archived);
+  if (!list.length) return "";
+  return `<section>
+    <div class="sec-head"><h2>分帳本</h2><button class="link" data-action="ledger-menu">全部</button></div>
+    <div class="list">${list.map(ledgerRow).join("")}</div>
+  </section>`;
+}
+
+function ledgerRow(led) {
+  const t = ledgerTotals(led);
+  const me = ledgerBalances(led)[meId(led)] || 0;
+  const meText = Math.abs(me) < 0.005 ? "已結清" : me > 0 ? `別人要還你 ${curMoney(led, me)}` : `你要還 ${curMoney(led, -me)}`;
+  return `<button class="row" data-action="open-ledger" data-id="${led.id}">
+    <span class="badge" style="background:${led.color || "#5b8def"}">${icon("luggage")}</span>
+    <span class="row-main"><b>${esc(led.name)}${led.archived ? ` <span class="tag">已封存</span>` : ""}</b>
+      <small>${led.members.length} 人 · ${t.n} 筆 · ${meText}</small></span>
+    <span class="amt num">${curMoney(led, t.total)}</span>
+  </button>`;
+}
+
+function viewLedger(led) {
+  const t = ledgerTotals(led);
+  const bal = ledgerBalances(led);
+  const sugg = settleSuggestions(led);
+  const me = meId(led);
+  const items = ledgerOf(led.id).sort((a, b) => a.date !== b.date ? b.date.localeCompare(a.date) : b.id - a.id);
+
+  let h = `<div class="ledger-bar">
+    <button class="link" data-action="ledger-exit">‹ 回到我的記帳本</button>
+    <button class="btn-sm" data-action="edit-ledger" data-id="${led.id}">編輯分帳本</button>
+  </div>`;
+
+  h += `<section class="card ledger-head">
+    <div class="kv"><span class="muted small">${esc(CURRENCIES.find(c => c[0] === led.currency)?.[1] || led.currency)}${led.currency !== "TWD" && Number(led.rate) > 0 ? ` · 1 ${led.currency} ＝ ${led.rate} 台幣` : ""}</span>
+      ${led.archived ? `<span class="tag">已封存</span>` : ""}</div>
+    <div class="trio">
+      <div><small>總花費</small><b class="num">${curMoney(led, t.total)}</b>${twdHint(led, t.total) ? `<small class="muted num">${twdHint(led, t.total)}</small>` : ""}</div>
+      <div><small>我的分攤</small><b class="num">${curMoney(led, t.mine)}</b>${twdHint(led, t.mine) ? `<small class="muted num">${twdHint(led, t.mine)}</small>` : ""}</div>
+      <div><small>筆數</small><b class="num">${t.n}</b></div>
+    </div>
+    <div class="members">${led.members.map((m, i) => `<span class="tag">${esc(m.name)}${i === 0 && m.name !== "我" ? "（我）" : ""}</span>`).join("")}</div>
+  </section>`;
+
+  // 結算
+  h += `<section>
+    <div class="sec-head"><h2>結算</h2>${sugg.length ? `<small class="muted">照這樣還，轉帳次數最少</small>` : ""}</div>
+    <div class="card">
+      <div class="bal-list">${led.members.map(m => {
+        const v = bal[m.id] || 0;
+        const zero = Math.abs(v) < 0.005;
+        return `<div class="kv"><span>${esc(m.name)}${m.id === me && m.name !== "我" ? "（我）" : ""}</span>
+          <span class="num ${zero ? "muted" : v > 0 ? "income" : "expense"}">${zero ? "已結清" : (v > 0 ? "應收 " : "應付 ") + curMoney(led, Math.abs(v))}</span></div>`;
+      }).join("")}</div>
+      ${sugg.length ? `<div class="list settle-list">${sugg.map(s => `<div class="row">
+          <span class="row-main"><b>${esc(memberName(led, s.fromId))} → ${esc(memberName(led, s.toId))}</b>
+            <small class="num">${curMoney(led, s.amount)}${twdHint(led, s.amount) ? " " + twdHint(led, s.amount) : ""}</small></span>
+          <span class="row-actions"><button class="btn-sm primary" data-action="ledger-settle" data-from="${s.fromId}" data-to="${s.toId}" data-amount="${s.amount}">記錄還款</button></span>
+        </div>`).join("")}</div>`
+        : t.n ? `<p class="small muted">大家都結清了！</p>` : `<p class="small muted">按下面的「記一筆」新增第一筆花費。</p>`}
+    </div>
+  </section>`;
+
+  // 明細
+  if (!items.length) {
+    h += `<div class="empty">${icon("luggage", "empty-ic")}<span>還沒有花費。按「記一筆」記下誰付了錢、哪些人要分。</span></div>`;
+    return h;
+  }
+  const groups = {};
+  for (const it of items) (groups[it.date] = groups[it.date] || []).push(it);
+  for (const d of Object.keys(groups)) {
+    const out = groups[d].filter(x => x.kind === "exp").reduce((s, x) => s + x.amount, 0);
+    h += `<section>
+      <div class="day-head"><span>${mdw(d)}${d === todayStr() ? " · 今天" : ""}</span><span class="num">${out ? curMoney(led, out) : ""}</span></div>
+      <div class="list">${groups[d].map(it => ledgerItemRow(led, it)).join("")}</div>
+    </section>`;
+  }
+  return h;
+}
+
+function ledgerItemRow(led, it) {
+  const me = meId(led);
+  if (it.kind === "pay") {
+    return `<button class="row" data-action="edit-ledger-item" data-id="${it.id}">
+      <span class="badge" style="background:#ffffff">${icon("portal")}</span>
+      <span class="row-main"><b>還款</b><small>${esc(memberName(led, it.fromId))} → ${esc(memberName(led, it.toId))}${it.note ? " · " + esc(it.note) : ""}</small></span>
+      <span class="amt num transfer">${curMoney(led, it.amount)}</span>
+    </button>`;
+  }
+  const sh = sharesOf(led, it);
+  const who = Object.keys(sh);
+  const split = it.split === "custom" ? "自訂分攤" : who.length === led.members.length ? "大家平分" : who.map(id => memberName(led, id)).join("、") + " 平分";
+  const mine = sh[me];
+  const ci = catInfo(it.category || "其他");
+  return `<button class="row" data-action="edit-ledger-item" data-id="${it.id}">
+    <span class="badge" style="background:${ci.color}">${icon(ci.icon)}</span>
+    <span class="row-main"><b>${esc(it.title || it.category || "花費")}${it.txId && transactions.some(t => t.id === it.txId) ? ` <span class="tag">已記帳</span>` : ""}</b>
+      <small>${esc(memberName(led, it.payerId))} 付 · ${esc(split)}${mine ? ` · 我分攤 ${curMoney(led, mine)}` : ""}</small></span>
+    <span class="amt num expense">${curMoney(led, it.amount)}</span>
+  </button>`;
+}
+
+// ---- 切換記帳本 ----
+function openLedgerMenu() {
+  const active = ledgers.filter(l => !l.archived);
+  const archived = ledgers.filter(l => l.archived);
+  const cur = ui.ledger;
+  openSheet("切換記帳本", `<div class="stack">
+    <div class="list">
+      <button class="row" data-action="ledger-exit">
+        <span class="badge" style="background:var(--pop)">${icon("book")}</span>
+        <span class="row-main"><b>我的記帳本 ${!cur ? `<span class="pill pill-done">目前</span>` : ""}</b><small>帳戶、收支、股票</small></span>
+      </button>
+      ${active.map(l => ledgerRow(l).replace("</b>", `${cur === l.id ? ` <span class="pill pill-done">目前</span>` : ""}</b>`)).join("")}
+    </div>
+    <p class="small muted">分帳本用來記出國旅行、和朋友聚餐等多人分攤的花費，會算出誰該還誰多少。分帳本的金額不會算進你的帳戶餘額，除非你選擇「記到我的記帳本」。</p>
+    <button class="btn-primary" data-action="add-ledger">＋ 新增分帳本</button>
+    ${archived.length ? `<details class="archived"><summary>已封存（${archived.length}）</summary><div class="list">${archived.map(ledgerRow).join("")}</div></details>` : ""}
+  </div>`);
+}
+
+function enterLedger(id) {
+  ui.ledger = id;
+  closeSheet();
+  window.scrollTo(0, 0);
+  render();
+}
+
+// ---- 新增／編輯分帳本 ----
+function openLedgerForm(led) {
+  const l = led || { name: "", currency: "TWD", rate: "", members: [{ id: "m" + uid(), name: "我" }], color: ACCOUNT_COLORS[ledgers.length % ACCOUNT_COLORS.length] };
+  const used = new Set();
+  if (led) for (const it of ledgerOf(led.id)) {
+    if (it.kind === "pay") { used.add(it.fromId); used.add(it.toId); continue; }
+    used.add(it.payerId);
+    for (const k of Object.keys(sharesOf(led, it))) used.add(k);
+  }
+  let members = l.members.map(m => ({ id: m.id, name: m.name }));
+  let color = l.color || ACCOUNT_COLORS[1];
+
+  openSheet(led ? "編輯分帳本" : "新增分帳本", `<form id="ledger-form" novalidate>
+    ${field("名稱", `<input id="l-name" maxlength="30" value="${esc(l.name)}" placeholder="例如：2027 東京五天四夜">`)}
+    <div class="form-row">
+      ${field("幣別", `<select id="l-cur">${CURRENCIES.map(([c, n]) => `<option value="${c}" ${c === l.currency ? "selected" : ""}>${n} ${c}</option>`).join("")}</select>`)}
+      <label class="field" id="l-rate-box"><span id="l-rate-label"></span><input id="l-rate" type="number" inputmode="decimal" min="0" step="any" value="${esc(l.rate)}" placeholder="例如 0.21"></label>
+    </div>
+    <p class="small muted" id="l-rate-hint"></p>
+    <div class="field"><span>分帳人</span>
+      <div id="l-members" class="mem-list"></div>
+      <div class="mem-add"><input id="l-new-mem" maxlength="12" placeholder="輸入名字，例如：小明"><button type="button" class="btn-sm" id="l-add-mem">＋ 加入</button></div>
+    </div>
+    <div class="field"><span>顏色</span><div class="swatches">${ACCOUNT_COLORS.map(c => `<button type="button" class="swatch" data-color="${c}" style="background:${c}" aria-pressed="${c === color}" aria-label="顏色"></button>`).join("")}</div></div>
+    ${led ? `<label class="check-opt"><input type="checkbox" id="l-arch" ${led.archived ? "checked" : ""}> 封存（旅行結束、都結清後，收起來不顯示在首頁）</label>` : ""}
+    ${formActions(!!led)}
+  </form>`);
+
+  function drawMembers() {
+    $("l-members").innerHTML = members.map((m, i) => `<div class="mem-row" data-i="${i}">
+      <input class="mem-name" maxlength="12" value="${esc(m.name)}" aria-label="分帳人名字">
+      ${i === 0 ? `<span class="tag">我</span>` : used.has(m.id) ? `<span class="small muted">有紀錄</span>` : `<button type="button" class="k-del" aria-label="移除">✕</button>`}
+    </div>`).join("");
+    document.querySelectorAll("#l-members .mem-row").forEach(row => {
+      const i = Number(row.dataset.i);
+      row.querySelector(".mem-name").oninput = e => { members[i].name = e.target.value; };
+      const del = row.querySelector(".k-del");
+      if (del) del.onclick = () => { members.splice(i, 1); drawMembers(); };
+    });
+  }
+  function addMember() {
+    const v = $("l-new-mem").value.trim();
+    if (!v) return;
+    members.push({ id: "m" + uid(), name: v.slice(0, 12) });
+    $("l-new-mem").value = "";
+    drawMembers();
+    $("l-new-mem").focus();
+  }
+  function drawRate() {
+    const c = $("l-cur").value;
+    $("l-rate-box").hidden = c === "TWD";
+    $("l-rate-label").textContent = `匯率（1 ${c} ＝ ? 台幣）`;
+    $("l-rate-hint").textContent = c === "TWD" ? "" : "填匯率會顯示約等於多少台幣，記到我的記帳本時也會用這個匯率換算。可以之後再改。";
+  }
+  drawMembers();
+  drawRate();
+  $("l-cur").onchange = drawRate;
+  $("l-add-mem").onclick = addMember;
+  $("l-new-mem").addEventListener("keydown", e => { if (e.key === "Enter") { e.preventDefault(); e.stopPropagation(); addMember(); } });
+  document.querySelectorAll("#ledger-form .swatch").forEach(b => {
+    b.onclick = () => { color = b.dataset.color; document.querySelectorAll("#ledger-form .swatch").forEach(x => x.setAttribute("aria-pressed", String(x === b))); };
+  });
+
+  bindSave("ledger-form", () => {
+    if ($("l-new-mem").value.trim()) addMember();
+    const name = $("l-name").value.trim();
+    const currency = $("l-cur").value;
+    const rate = currency === "TWD" ? 1 : Number($("l-rate").value) || "";
+    if (!name) return showErr("請輸入分帳本名稱。");
+    members = members.map(m => ({ id: m.id, name: m.name.trim() })).filter((m, i) => i === 0 || m.name);
+    if (!members[0].name) members[0].name = "我";
+    if (members.length < 2) return showErr("至少要加入 1 位分帳人（加上你自己 2 人）。");
+    if (new Set(members.map(m => m.name)).size !== members.length) return showErr("分帳人的名字不能重複。");
+    if (led && currency !== led.currency && ledgerOf(led.id).length) return showErr("已經有紀錄的分帳本不能改幣別。");
+    const data = { name, currency, rate, members, color };
+    if (led) {
+      Object.assign(led, data, { archived: $("l-arch").checked });
+      afterChange("已更新分帳本");
+    } else {
+      const id = uid();
+      ledgers.push(Object.assign({ id, created: todayStr(), archived: false }, data));
+      ui.ledger = id;
+      afterChange("已建立分帳本，開始記第一筆吧");
+    }
+  });
+
+  if (led) armDelete($("f-del"), () => {
+    const linked = ledgerOf(led.id).map(x => x.txId).filter(Boolean);
+    ledgerItems = ledgerItems.filter(x => x.ledgerId !== led.id);
+    ledgers = ledgers.filter(x => x.id !== led.id);
+    if (linked.length) transactions = transactions.filter(t => !linked.includes(t.id));
+    ui.ledger = null;
+    afterChange(linked.length ? `已刪除分帳本，以及記到記帳本的 ${linked.length} 筆` : "已刪除分帳本");
+  });
+}
+
+// ---- 記一筆（分帳本） ----
+function openLedgerItem(led, item) {
+  if (item && item.kind === "pay") return openLedgerPay(led, item);
+  const me = meId(led);
+  const it = item || { date: todayStr(), title: "", amount: "", payerId: me, split: "equal", members: led.members.map(m => m.id), shares: {}, category: "餐飲", note: "" };
+  let split = it.split;
+  const linkedTx = it.txId ? transactions.find(t => t.id === it.txId) : null;
+
+  openSheet(item ? "編輯花費" : `記一筆 · ${led.name}`, `<form id="li-form" novalidate>
+    <div class="amount-input"><span>${led.currency === "TWD" ? "NT$" : led.currency}</span>
+      <input id="li-amount" type="number" inputmode="decimal" min="0" step="any" value="${it.amount}" placeholder="0" aria-label="金額">
+    </div>
+    <p class="small muted num" id="li-twd"></p>
+    <div class="form-row">
+      ${field("項目", `<input id="li-title" maxlength="40" value="${esc(it.title)}" placeholder="例如：晚餐、車票">`)}
+      ${field("分類", catSelect("expense", it.category).replace('id="f-cat"', 'id="li-cat"'))}
+    </div>
+    <div class="form-row">
+      ${field("誰付的錢", `<select id="li-payer">${led.members.map(m => `<option value="${m.id}" ${m.id === it.payerId ? "selected" : ""}>${esc(m.name)}${m.id === me && m.name !== "我" ? "（我）" : ""}</option>`).join("")}</select>`)}
+      ${field("日期", `<input id="li-date" type="date" value="${it.date}">`)}
+    </div>
+    <div class="field"><span>怎麼分</span>
+      <div class="seg seg-2" role="group" aria-label="分攤方式">
+        <button type="button" data-split="equal" aria-pressed="${split === "equal"}">平分</button>
+        <button type="button" data-split="custom" aria-pressed="${split === "custom"}">自訂金額</button>
+      </div>
+    </div>
+    <div id="li-split" class="split-list"></div>
+    <p class="small" id="li-split-sum"></p>
+    ${field("備註", `<input id="li-note" maxlength="60" value="${esc(it.note || "")}" placeholder="選填">`)}
+    <div class="card inset" id="li-book-box">
+      <label class="check-opt"><input type="checkbox" id="li-book" ${linkedTx ? "checked" : ""}> 我付的錢，記到我的記帳本（從哪個帳戶付）</label>
+      <div id="li-book-fields" class="form-row"></div>
+      <p class="small muted">記你實際付出的全額。之後朋友還你錢時，在「記錄還款」勾選記到記帳本，就會記成收入，帳戶餘額才會對。</p>
+    </div>
+    ${formActions(!!item)}
+  </form>`);
+
+  function amount() { return Number($("li-amount").value) || 0; }
+  function drawSplit() {
+    const box = $("li-split");
+    if (split === "equal") {
+      const chosen = new Set([...document.querySelectorAll("#li-split .sp-on")].length ? [...document.querySelectorAll("#li-split .sp-on:checked")].map(x => x.value) : it.split === "equal" ? it.members : led.members.map(m => m.id));
+      box.innerHTML = led.members.map(m => `<label class="split-row"><input type="checkbox" class="sp-on" value="${m.id}" ${chosen.has(m.id) ? "checked" : ""}>
+        <span>${esc(m.name)}${m.id === me && m.name !== "我" ? "（我）" : ""}</span><b class="num sp-val"></b></label>`).join("");
+    } else {
+      const prev = {};
+      document.querySelectorAll("#li-split .sp-amt").forEach(x => { prev[x.dataset.id] = x.value; });
+      const init = Object.keys(prev).length ? prev : it.split === "custom" ? it.shares : {};
+      box.innerHTML = led.members.map(m => `<label class="split-row"><span>${esc(m.name)}${m.id === me && m.name !== "我" ? "（我）" : ""}</span>
+        <input class="sp-amt num" data-id="${m.id}" type="number" inputmode="decimal" min="0" step="any" value="${init[m.id] ?? ""}" placeholder="0"></label>`).join("");
+    }
+    box.querySelectorAll("input").forEach(x => { x.oninput = refresh; x.onchange = refresh; });
+    refresh();
+  }
+  function current() {
+    if (split === "equal") return { split, members: [...document.querySelectorAll("#li-split .sp-on:checked")].map(x => x.value), shares: {} };
+    const shares = {};
+    document.querySelectorAll("#li-split .sp-amt").forEach(x => { if (Number(x.value)) shares[x.dataset.id] = curRound(led, Number(x.value)); });
+    return { split, members: Object.keys(shares), shares };
+  }
+  function refresh() {
+    const a = amount();
+    $("li-twd").textContent = twdHint(led, a);
+    const c = current();
+    const sh = sharesOf(led, Object.assign({ amount: curRound(led, a) }, c));
+    const sum = $("li-split-sum");
+    if (split === "equal") {
+      document.querySelectorAll("#li-split .split-row").forEach(r => {
+        const id = r.querySelector(".sp-on").value;
+        r.querySelector(".sp-val").textContent = sh[id] ? curMoney(led, sh[id]) : "—";
+      });
+      sum.textContent = c.members.length ? `${c.members.length} 人平分` : "請至少勾選 1 人";
+      sum.className = c.members.length ? "small muted" : "small expense";
+    } else {
+      const total = Object.values(c.shares).reduce((s, v) => s + v, 0);
+      const left = curRound(led, a - total);
+      sum.textContent = left === 0 ? "分攤金額剛好" : left > 0 ? `還有 ${curMoney(led, left)} 沒分配` : `多分了 ${curMoney(led, -left)}`;
+      sum.className = left === 0 ? "small muted" : "small expense";
+    }
+    const payerMe = $("li-payer").value === me;
+    $("li-book-box").hidden = !payerMe;
+    drawBook();
+  }
+  let bookDrawn = false;
+  function drawBook() {
+    const on = $("li-book").checked && !$("li-book-box").hidden;
+    if (on && !bookDrawn) {
+      if (!banks().length) { $("li-book-fields").innerHTML = `<p class="small expense">請先在「帳戶」新增帳戶。</p>`; return; }
+      const acc = linkedTx ? linkedTx.accountId : banks()[0].id;
+      $("li-book-fields").innerHTML = field("付款帳戶", accountSelect("li-acc", [...banks(), ...cards()], acc));
+      bookDrawn = true;
+    }
+    $("li-book-fields").hidden = !on;
+  }
+  document.querySelectorAll("#li-form .seg button").forEach(b => {
+    b.onclick = () => {
+      split = b.dataset.split;
+      document.querySelectorAll("#li-form .seg button").forEach(x => x.setAttribute("aria-pressed", String(x === b)));
+      drawSplit();
+    };
+  });
+  $("li-amount").oninput = refresh;
+  $("li-payer").onchange = refresh;
+  $("li-book").onchange = drawBook;
+  drawSplit();
+
+  bindSave("li-form", () => {
+    const a = curRound(led, amount());
+    if (!(a > 0)) return showErr("請輸入金額。");
+    const c = current();
+    if (!c.members.length) return showErr(split === "equal" ? "請至少勾選 1 人分攤。" : "請填每個人分攤的金額。");
+    if (split === "custom") {
+      const total = curRound(led, Object.values(c.shares).reduce((s, v) => s + v, 0));
+      if (total !== a) return showErr(`每個人分攤的加起來（${curMoney(led, total)}）要等於金額（${curMoney(led, a)}）。`);
+    }
+    const date = $("li-date").value || todayStr();
+    const title = $("li-title").value.trim();
+    const category = $("li-cat").value;
+    const payerId = $("li-payer").value;
+    const note = $("li-note").value.trim();
+    const book = payerId === me && $("li-book").checked && $("li-acc");
+    if (book && led.currency !== "TWD" && !(Number(led.rate) > 0)) return showErr("要記到我的記帳本，請先在「編輯分帳本」填匯率。");
+
+    const data = { date, title, amount: a, payerId, split, members: c.members, shares: c.shares, category, note };
+    const target = item || Object.assign({ id: uid(), ledgerId: led.id, kind: "exp" }, {});
+    Object.assign(target, data);
+    if (!item) ledgerItems.push(target);
+
+    // 記到我的記帳本
+    const txData = book ? {
+      type: "expense", amount: toTwd(led, a), accountId: Number($("li-acc").value), category, date,
+      note: `${led.name}・${title || category}${led.currency !== "TWD" ? `（${curMoney(led, a)}）` : ""}`, ledgerId: led.id
+    } : null;
+    syncLinkedTx(target, txData);
+    afterChange(item ? "已更新" : "已記下");
+  });
+
+  if (item) armDelete($("f-del"), () => {
+    syncLinkedTx(item, null);
+    ledgerItems = ledgerItems.filter(x => x.id !== item.id);
+    afterChange("已刪除這筆");
+  });
+}
+
+// 分帳本的一筆 ↔ 我的記帳本的一筆
+function syncLinkedTx(target, txData) {
+  const existing = target.txId ? transactions.find(t => t.id === target.txId) : null;
+  if (txData) {
+    if (existing) Object.assign(existing, txData);
+    else { const id = uid() + 1; transactions.push(Object.assign({ id }, txData)); target.txId = id; }
+  } else {
+    if (existing) transactions = transactions.filter(t => t.id !== existing.id);
+    delete target.txId;
+  }
+}
+
+// ---- 記錄還款 ----
+function openLedgerPay(led, item, preset = {}) {
+  const me = meId(led);
+  const it = item || Object.assign({ date: todayStr(), fromId: led.members[1].id, toId: me, amount: "", note: "" }, preset);
+  const linkedTx = it.txId ? transactions.find(t => t.id === it.txId) : null;
+  const opts = sel => led.members.map(m => `<option value="${m.id}" ${m.id === sel ? "selected" : ""}>${esc(m.name)}${m.id === me && m.name !== "我" ? "（我）" : ""}</option>`).join("");
+
+  openSheet(item ? "編輯還款" : "記錄還款", `<form id="lp-form" novalidate>
+    <div class="amount-input"><span>${led.currency === "TWD" ? "NT$" : led.currency}</span>
+      <input id="lp-amount" type="number" inputmode="decimal" min="0" step="any" value="${it.amount}" placeholder="0" aria-label="金額">
+    </div>
+    <p class="small muted num" id="lp-twd"></p>
+    <div class="form-row">
+      ${field("誰還錢", `<select id="lp-from">${opts(it.fromId)}</select>`)}
+      ${field("還給誰", `<select id="lp-to">${opts(it.toId)}</select>`)}
+    </div>
+    <div class="form-row">
+      ${field("日期", `<input id="lp-date" type="date" value="${it.date}">`)}
+      ${field("備註", `<input id="lp-note" maxlength="60" value="${esc(it.note || "")}" placeholder="例如：LINE Pay">`)}
+    </div>
+    <div class="card inset" id="lp-book-box">
+      <label class="check-opt"><input type="checkbox" id="lp-book" ${linkedTx ? "checked" : ""}> <span id="lp-book-label"></span></label>
+      <div id="lp-book-fields"></div>
+    </div>
+    ${formActions(!!item)}
+  </form>`);
+
+  function refresh() {
+    $("lp-twd").textContent = twdHint(led, Number($("lp-amount").value) || 0);
+    const from = $("lp-from").value, to = $("lp-to").value;
+    const mine = from === me || to === me;
+    $("lp-book-box").hidden = !mine;
+    $("lp-book-label").textContent = to === me ? "收到的錢記到我的記帳本（記成收入）" : "我付的錢記到我的記帳本（記成支出）";
+    const on = mine && $("lp-book").checked;
+    const box = $("lp-book-fields");
+    if (on && banks().length) {
+      const keepAcc = $("lp-acc") ? Number($("lp-acc").value) : linkedTx ? linkedTx.accountId : banks()[0].id;
+      const keepCat = $("f-cat") ? $("f-cat").value : linkedTx ? linkedTx.category : null;
+      const type = to === me ? "income" : "expense";
+      if (box.dataset.type !== type) {
+        box.innerHTML = `<div class="form-row">${field(type === "income" ? "入帳帳戶" : "付款帳戶", accountSelect("lp-acc", type === "income" ? banks() : [...banks(), ...cards()], keepAcc))}${field("分類", catSelect(type, linkedTx && linkedTx.type === type ? keepCat : type === "income" ? "其他收入" : "其他"))}</div>`;
+        box.dataset.type = type;
+      }
+    }
+    box.hidden = !on;
+  }
+  ["lp-amount", "lp-from", "lp-to", "lp-book"].forEach(id => { $(id).oninput = refresh; $(id).onchange = refresh; });
+  refresh();
+
+  bindSave("lp-form", () => {
+    const a = curRound(led, Number($("lp-amount").value) || 0);
+    const fromId = $("lp-from").value, toId = $("lp-to").value;
+    if (!(a > 0)) return showErr("請輸入金額。");
+    if (fromId === toId) return showErr("還錢的人和收錢的人不能一樣。");
+    const date = $("lp-date").value || todayStr();
+    const note = $("lp-note").value.trim();
+    const book = (fromId === me || toId === me) && $("lp-book").checked && $("lp-acc");
+    if (book && led.currency !== "TWD" && !(Number(led.rate) > 0)) return showErr("要記到我的記帳本，請先在「編輯分帳本」填匯率。");
+    const target = item || { id: uid(), ledgerId: led.id, kind: "pay" };
+    Object.assign(target, { date, fromId, toId, amount: a, note });
+    if (!item) ledgerItems.push(target);
+    const income = toId === me;
+    syncLinkedTx(target, book ? {
+      type: income ? "income" : "expense", amount: toTwd(led, a), accountId: Number($("lp-acc").value), category: $("f-cat").value, date,
+      note: `${led.name}・${income ? memberName(led, fromId) + " 還款" : "還給 " + memberName(led, toId)}`, ledgerId: led.id
+    } : null);
+    afterChange(item ? "已更新還款" : "已記錄還款");
+  });
+
+  if (item) armDelete($("f-del"), () => {
+    syncLinkedTx(item, null);
+    ledgerItems = ledgerItems.filter(x => x.id !== item.id);
+    afterChange("已刪除這筆還款");
+  });
+}
+
 // ========== 7-2. Google 試算表同步 ==========
 // 做法：記住「試算表上已經有哪些紀錄、內容是什麼」，
 // 每次資料變動後拿目前的紀錄來比對，只把不一樣的送出去。
@@ -2777,9 +3557,9 @@ let dataBase = load(DATA_KEYS.base, null);
 let dirty = load(DATA_KEYS.dirty, {});
 let serverRev = load(DATA_KEYS.rev, 0);
 
-const COLLECTIONS = ["acc", "tx", "rec", "wish", "chk", "stk"];
+const COLLECTIONS = ["acc", "tx", "rec", "wish", "chk", "stk", "led", "lex"];
 function collection(col) {
-  return { acc: accounts, tx: transactions, rec: recurring, wish: wishlist, chk: checks, stk: stocks }[col];
+  return { acc: accounts, tx: transactions, rec: recurring, wish: wishlist, chk: checks, stk: stocks, led: ledgers, lex: ledgerItems }[col];
 }
 
 // 這台裝置上的所有資料，每筆一把鑰匙，例如 "tx:1730..."
@@ -2833,6 +3613,8 @@ function saveLocalOnly() {
   save(KEYS.checks, checks);
   save(KEYS.stocks, stocks);
   save(KEYS.settings, appSettings);
+  save(KEYS.ledgers, ledgers);
+  save(KEYS.ledgerItems, ledgerItems);
   save(DATA_KEYS.base, dataBase);
   save(DATA_KEYS.dirty, dirty);
   save(DATA_KEYS.rev, serverRev);
@@ -2891,7 +3673,7 @@ async function downloadRemote() {
   const nTx = res.changes.filter(c => c.data && c.key.startsWith("tx:")).length;
   const ok = await askConfirm(`雲端有 ${nAcc} 個帳戶、${nTx} 筆紀錄。下載後，這台裝置目前的資料會被雲端的資料取代。確定要下載嗎？`, "下載雲端資料", true);
   if (!ok) return;
-  accounts = []; transactions = []; recurring = []; wishlist = []; checks = []; plan = []; stocks = []; appSettings = Object.assign({}, DEFAULT_SETTINGS);
+  accounts = []; transactions = []; recurring = []; wishlist = []; checks = []; plan = []; stocks = []; ledgers = []; ledgerItems = []; appSettings = Object.assign({}, DEFAULT_SETTINGS);
   dataBase = {};
   dirty = {};
   applyRemote(res.changes);
@@ -3200,10 +3982,26 @@ document.addEventListener("click", e => {
   const id = Number(el.dataset.id);
 
   switch (action) {
-    case "tab": ui.tab = el.dataset.tab; window.scrollTo(0, 0); render(); if (ui.tab === "stocks") fetchQuotes(false); break;
+    case "tab": ui.tab = el.dataset.tab; ui.ledger = null; window.scrollTo(0, 0); render(); if (ui.tab === "stocks") fetchQuotes(false); break;
     case "close-sheet": dismissSheet(); break;
 
-    case "add-tx": openTxForm(null); break;
+    case "add-tx": if (ui.ledger && findLedger(ui.ledger)) openLedgerItem(findLedger(ui.ledger), null); else openTxForm(null); break;
+
+    case "ledger-menu": openLedgerMenu(); break;
+    case "ledger-exit": ui.ledger = null; closeSheet(); window.scrollTo(0, 0); render(); break;
+    case "open-ledger": enterLedger(id); break;
+    case "add-ledger": openLedgerForm(null); break;
+    case "edit-ledger": openLedgerForm(findLedger(id)); break;
+    case "edit-ledger-item": {
+      const it = ledgerItems.find(x => x.id === id);
+      if (it) openLedgerItem(findLedger(it.ledgerId), it);
+      break;
+    }
+    case "ledger-settle": {
+      const led = findLedger(ui.ledger);
+      if (led) openLedgerPay(led, null, { fromId: el.dataset.from, toId: el.dataset.to, amount: Number(el.dataset.amount) });
+      break;
+    }
     case "edit-tx": {
       const t = transactions.find(x => x.id === id);
       if (t && t.type === "trade") openTradeForm(stocks.find(x => x.id === t.stockId), t);
@@ -3245,6 +4043,8 @@ document.addEventListener("click", e => {
     case "edit-recurring": openRecurringForm(recurring.find(r => r.id === id)); break;
     case "open-recurring": openRecurringPay(recurring.find(r => r.id === id)); break;
     case "enable-notify": enableNotify(); break;
+    case "ap-test": applePayTest(); break;
+    case "ap-copy-url": copyText(syncSettings.url, "已複製同步網址，貼到捷徑的網址欄"); break;
     case "test-notify":
       toast(showNote("記帳本測試通知", "通知設定成功！到期的固定支出和股票到價都會這樣提醒你。") ? "已傳送測試通知" : "通知還沒開啟");
       break;
@@ -3278,6 +4078,7 @@ document.addEventListener("click", e => {
 
 document.addEventListener("change", e => {
   if (e.target.id === "flt-type") { ui.filterType = e.target.value; render(); }
+  else if (e.target.id === "ap-default") { appSettings.applePayAccountId = Number(e.target.value); persist(); toast("已更新預設帳戶"); }
   else if (e.target.id === "flt-acc") { ui.filterAccount = e.target.value; render(); }
   else if (e.target.id === "restore-file") { restoreFrom(e.target.files[0]); }
 });
