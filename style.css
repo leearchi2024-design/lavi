@@ -802,3 +802,13 @@ body.desk .tabbar-inner { padding: 0 280px 0 24px; }
 .desk-reports .trend { max-height: 260px; }
 .stock-table td { white-space: nowrap; }
 body.desk .card-cc, body.desk .stock-card { gap: 10px; }
+/* 電腦版但視窗比較窄（例如畫面放大 150%）：多欄改成一欄，選單縮小 */
+@media (max-width: 1150px) {
+  body.desk .desk-grid.g-main, body.desk .desk-grid.g-half, body.desk .desk-reports,
+  body.desk[data-tab="plan"] #view, body.desk[data-tab="settings"] #view, body.desk[data-tab="ledger"] #view { grid-template-columns: minmax(0, 1fr); }
+  body.desk .desk-reports > section:nth-child(4) { grid-column: auto; }
+  body.desk .brand { margin-right: 12px; }
+  body.desk .tabbar button { padding: 0 10px; }
+  body.desk .tabbar-inner { padding-right: 250px; }
+  body.desk .ledger-chip { right: 140px; }
+}

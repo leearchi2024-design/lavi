@@ -1034,9 +1034,10 @@ function trendChart(ym) {
 }
 
 // ========== 5-7. 電腦版（寬螢幕）畫面 ==========
-// 螢幕寬度 1024px 以上改用電腦版：上方選單、表格、多欄排列、簡潔的辦公風格
-// 手機（窄螢幕）完全維持原本的冒險插畫風，兩邊共用同一份資料
-const DESK_QUERY = "(min-width: 1024px)";
+// 用滑鼠操作、而且視窗寬度 760px 以上 → 電腦版：上方選單、表格、多欄排列、簡潔的辦公風格
+// 手機、平板（用手指點）完全維持原本的冒險插畫風，兩邊共用同一份資料
+// （不只看寬度：電腦常把畫面放大 125%～150%，實際寬度會比螢幕解析度小很多）
+const DESK_QUERY = "(min-width: 760px) and (hover: hover) and (pointer: fine)";
 let deskMedia = null;
 try { deskMedia = window.matchMedia(DESK_QUERY); } catch (e) { /* 不支援就一律用手機版 */ }
 function isDesk() { return !!(deskMedia && deskMedia.matches); }
