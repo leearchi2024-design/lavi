@@ -817,3 +817,36 @@ body.desk .card-cc, body.desk .stock-card { gap: 10px; }
 .dtable tr.info-row td { color: var(--muted); font-size: 12.5px; background: #fafbfc; }
 .dtable td .btn-sm { margin-top: 4px; }
 .fix-btn { align-self: flex-start; }
+
+/* ---------- 21. 日常開銷預算與 HP ---------- */
+.hp-bar {
+  width: 100%; height: 18px; margin-top: 10px;
+  border: var(--line); border-radius: 99px; background: var(--paper); overflow: hidden;
+}
+.hp-bar i { display: block; height: 100%; border-radius: 99px; min-width: 0; transition: width 0.3s; }
+.hp-high i { background: #34b06d; }
+.hp-mid i { background: #f2b418; }
+.hp-low i { background: #e2463b; }
+.hp-ends span:first-child { font-weight: 700; color: var(--ink); }
+.budget-btn {
+  display: flex; flex-direction: column; align-items: center; width: 100%;
+  background: none; border: 0; padding: 0; font: inherit; color: inherit; cursor: pointer;
+}
+.net-sub { margin-top: 6px; font-size: 14px; color: var(--muted); }
+.net-sub b { font-size: 18px; font-weight: 700; color: var(--muted); }
+.budget-set { margin-bottom: 8px; }
+
+/* 電腦版：總覽最上面的大卡片 */
+.budget-card {
+  width: 100%; display: grid; grid-template-columns: minmax(260px, 1fr) 2fr; gap: 28px; align-items: center;
+  text-align: left; font: inherit; color: inherit; cursor: pointer; background: var(--paper);
+}
+.budget-card:hover { border-color: var(--pop); }
+.budget-main { display: flex; flex-direction: column; gap: 2px; }
+.budget-main small { font-size: 13px; font-weight: 700; color: var(--muted); }
+.budget-main b { font-size: 36px; font-weight: 800; line-height: 1.2; }
+.budget-hp .hp-bar { margin-top: 0; height: 16px; }
+body.desk .hp-bar { border: 0; background: var(--soft); }
+.empty-budget { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; }
+@media (max-width: 1150px) { body.desk .budget-card { grid-template-columns: 1fr; gap: 12px; } }
+body.desk .exp-ends { font-family: var(--font); font-size: 12.5px; margin-top: 6px; }

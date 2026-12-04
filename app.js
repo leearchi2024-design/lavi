@@ -410,6 +410,58 @@ function planSummaryHtml(dotCls) {
   return h;
 }
 
+// ---- 本月日常開銷預算（HP） ----
+// appSettings.budget = { amount, accountId, includeCards }
+function budgetAccount() {
+  const b = appSettings.budget || {};
+  const a = findAccount(b.accountId);
+  if (a && a.kind !== "card") return a;
+  return banks().find(x => /中國信託|中信/.test(x.bank)) || banks()[0] || null;   // 預設：中國信託
+}
+function budgetInfo() {
+  const b = appSettings.budget || {};
+  const amount = Number(b.amount) || 0;
+  const acc = budgetAccount();
+  if (!amount || !acc) return null;
+  const includeCards = b.includeCards !== false;
+  const ids = new Set([acc.id, ...(includeCards ? linkedCards(acc).map(c => c.id) : [])]);
+  const ym = todayStr().slice(0, 7);
+  const spent = transactions
+    .filter(t => t.type === "expense" && t.date.startsWith(ym) && ids.has(t.accountId) && !t.adjust)
+    .reduce((s, t) => s + t.amount, 0);
+  const left = amount - spent;
+  const now = new Date();
+  const daysLeft = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate() - now.getDate() + 1;
+  return { amount, acc, includeCards, spent, left, daysLeft, perDay: left > 0 ? Math.floor(left / daysLeft) : 0, pct: Math.max(0, Math.min(100, left / amount * 100)) };
+}
+function hpClass(pct) { return pct > 50 ? "hp-high" : pct > 20 ? "hp-mid" : "hp-low"; }
+
+function openBudgetForm() {
+  const b = appSettings.budget || {};
+  const acc = budgetAccount();
+  if (!acc) { ui.tab = "accounts"; render(); return toast("請先新增銀行帳戶"); }
+  openSheet("本月日常開銷", `<form id="budget-form" novalidate>
+    <p class="small muted">設定每個月日常開銷可以花多少，首頁會顯示還剩多少，下面的 HP 血量會跟著減少。每個月 1 號自動補滿。</p>
+    <div class="amount-input"><span>NT$</span><input id="b-amount" type="number" inputmode="numeric" min="0" step="1" value="${b.amount || ""}" placeholder="例如 12000" aria-label="每月預算"></div>
+    ${field("扣款帳戶（從這個帳戶花的錢才算）", accountSelect("b-acc", banks(), acc.id))}
+    <label class="check-opt"><input type="checkbox" id="b-cards" ${b.includeCards !== false ? "checked" : ""}> 由這個帳戶扣款的信用卡消費也算進去</label>
+    <p class="small muted">轉帳、存錢筒、股票買賣和對帳調整不會算進日常開銷。</p>
+    ${formActions(false)}
+  </form>`);
+  bindSave("budget-form", () => {
+    const amount = Math.round(Number($("b-amount").value) || 0);
+    if (amount < 0) return showErr("金額不能是負的。");
+    appSettings.budget = { amount, accountId: Number($("b-acc").value), includeCards: $("b-cards").checked };
+    afterChange(amount ? `每月日常開銷設定為 ${money(amount)}` : "已關閉日常開銷預算");
+  });
+}
+
+// HP 區塊（手機首頁、電腦總覽共用）
+function hpBarHtml(bi) {
+  return `<div class="hp-bar ${hpClass(bi.pct)}" role="progressbar" aria-valuemin="0" aria-valuemax="${bi.amount}" aria-valuenow="${Math.max(0, bi.left)}" aria-label="本月日常開銷剩餘"><i style="width:${bi.pct}%"></i></div>
+    <div class="exp-ends hp-ends"><span>HP ${Math.max(0, Math.round(bi.left)).toLocaleString("zh-TW")} / ${bi.amount.toLocaleString("zh-TW")}</span><span>${bi.left > 0 ? `還有 ${bi.daysLeft} 天 · 每天約 ${money(bi.perDay)}` : "HP 歸零！"}</span></div>`;
+}
+
 // ========== 5. 畫面 ==========
 function render() {
   const led = ui.ledger ? findLedger(ui.ledger) : null;
@@ -485,6 +537,7 @@ function viewHome() {
 
   const s = heroStats();
   const pct = Math.min(100, (s.exp - s.from) / (s.to - s.from) * 100);
+  const bi = budgetInfo();
 
   let h = `<section class="hero">
     ${heroSvg()}
@@ -492,9 +545,17 @@ function viewHome() {
     <p class="hero-lv">Lv. ${s.level} <small>(${s.exp} exp)</small></p>
     <div class="exp-bar" role="progressbar" aria-valuemin="${s.from}" aria-valuemax="${s.to}" aria-valuenow="${s.exp}" aria-label="經驗值"><i style="width:${pct}%"></i></div>
     <div class="exp-ends"><span>${s.from} exp</span><span>${s.to} exp</span></div>
+    ${bi ? hpBarHtml(bi) : ""}
     <div class="hero-money">
-      <span class="label">淨資產</span>
-      <b class="hero-amt num">${money(net)}</b>
+      ${bi ? `<button class="budget-btn" data-action="edit-budget">
+          <span class="label">本月日常開銷剩餘 · ${esc(bi.acc.bank)}</span>
+          <b class="hero-amt num ${bi.left < 0 ? "expense" : ""}">${money(bi.left)}</b>
+          <span class="hero-sub">預算 ${money(bi.amount)} · 已花 ${money(bi.spent)}</span>
+        </button>
+        <span class="net-sub">淨資產 <b class="num">${money(net)}</b></span>`
+      : `<button class="btn-sm budget-set" data-action="edit-budget">＋ 設定本月日常開銷預算</button>
+        <span class="label">淨資產</span>
+        <b class="hero-amt num">${money(net)}</b>`}
       <span class="hero-sub">銀行存款 ${money(bankTotal)} · 信用卡待繳 ${money(cardOwed)}</span>
       ${stockValue() > 0 ? `<span class="hero-sub">股票市值 ${money(stockValue())}（另計，不含在淨資產）</span>` : ""}
     </div>
@@ -981,7 +1042,12 @@ function viewReports() {
 
 // ---- 5-6 設定 ----
 function viewSettings() {
-  let h = viewNotifySettings();
+  const bi = budgetInfo();
+  let h = `<section class="card">
+    <div class="sec-head"><h2>本月日常開銷預算</h2><button class="btn-sm" data-action="edit-budget">${bi ? "修改" : "設定"}</button></div>
+    <p class="small muted">${bi ? `每月 ${money(bi.amount)}，從 ${esc(bi.acc.bank)}${bi.includeCards ? "（含它扣款的信用卡）" : ""}花的錢才算。本月還剩 ${money(bi.left)}。` : "設定每月日常開銷的金額，首頁會顯示剩多少，還有 HP 血量。"}</p>
+  </section>`;
+  h += viewNotifySettings();
   h += viewApplePaySettings();
   h += syncCard();
   h += `<section class="card">${syncGuide(!syncEnabled())}</section>`;
@@ -1128,7 +1194,17 @@ function deskHome() {
   const inc = sumBy(month, "income"), out = sumBy(month, "expense");
   const sv = stockValue();
 
-  let h = `<div class="kpi-row">
+  const bi = budgetInfo();
+  let h = bi ? `<button class="card budget-card" data-action="edit-budget">
+      <div class="budget-main">
+        <small>本月日常開銷剩餘 · ${esc(bi.acc.bank)}</small>
+        <b class="num ${bi.left < 0 ? "expense" : ""}">${money(bi.left)}</b>
+        <span class="kpi-sub">預算 ${money(bi.amount)} · 已花 ${money(bi.spent)}</span>
+      </div>
+      <div class="budget-hp">${hpBarHtml(bi)}</div>
+    </button>`
+    : `<button class="card budget-card empty-budget" data-action="edit-budget"><b>＋ 設定本月日常開銷預算</b><span class="kpi-sub">設定後這裡會顯示本月還能花多少，和 HP 血量</span></button>`;
+  h += `<div class="kpi-row">
     ${kpi("淨資產", money(net), net < 0 ? "expense" : "")}
     ${kpi("銀行存款", money(bankTotal))}
     ${kpi("信用卡待繳", money(cardOwed), cardOwed > 0 ? "expense" : "")}
@@ -4451,6 +4527,7 @@ document.addEventListener("click", e => {
     case "ledger-exit": ui.ledger = null; closeSheet(); window.scrollTo(0, 0); render(); break;
     case "open-ledger": enterLedger(id); break;
     case "add-ledger": openLedgerForm(null); break;
+    case "edit-budget": openBudgetForm(); break;
     case "fix-cash": openCashFix(findAccount(id)); break;
     case "desk-cat": ui.filterCat = ui.filterCat === el.dataset.cat ? "" : el.dataset.cat; render(); break;
     case "desk-clear-filter": ui.filterCat = ""; ui.query = ""; ui.filterType = "all"; ui.filterAccount = "all"; render(); break;
