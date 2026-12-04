@@ -213,7 +213,9 @@ const ui = {
   filterType: "all",
   filterAccount: "all",
   stockReorder: false,
-  ledger: null                 // 正在看的分帳本 id（null = 我的記帳本）
+  ledger: null,                // 正在看的分帳本 id（null = 我的記帳本）
+  query: "",                   // 電腦版明細：搜尋文字
+  filterCat: ""                // 電腦版明細：只看某個分類
 };
 
 // ========== 3. 工具 ==========
@@ -383,8 +385,13 @@ function render() {
   document.body.classList.toggle("in-ledger", !!led);
   const chip = $("ledger-chip");
   if (chip) chip.innerHTML = ledgerChipHtml();
-  $("page-title").textContent = led ? led.name : TITLES[ui.tab];
-  const views = { home: viewHome, records: viewRecords, accounts: viewAccounts, plan: viewPlan, stocks: viewStocks, settings: viewSettings };
+  const desk = isDesk();
+  document.body.classList.toggle("desk", desk);
+  document.body.dataset.tab = led ? "ledger" : ui.tab;
+  $("page-title").textContent = led ? led.name : (desk ? DESK_TITLES : TITLES)[ui.tab];
+  const views = desk
+    ? { home: deskHome, records: deskRecords, accounts: deskAccounts, plan: viewPlan, stocks: deskStocks, settings: viewSettings }
+    : { home: viewHome, records: viewRecords, accounts: viewAccounts, plan: viewPlan, stocks: viewStocks, settings: viewSettings };
   $("view").innerHTML = led ? viewLedger(led) : views[ui.tab]();
   document.querySelectorAll(".tabbar button").forEach(b => {
     const on = !led && b.dataset.tab === ui.tab;
@@ -1024,6 +1031,309 @@ function trendChart(ym) {
   });
   return `<div class="chart-legend"><span><i class="sw sw-in"></i>收入</span><span><i class="sw sw-out"></i>支出</span></div>
     <svg class="trend" viewBox="0 0 ${W} ${H}" role="img" aria-label="近六個月收支長條圖">${g}</svg>`;
+}
+
+// ========== 5-7. 電腦版（寬螢幕）畫面 ==========
+// 螢幕寬度 1024px 以上改用電腦版：上方選單、表格、多欄排列、簡潔的辦公風格
+// 手機（窄螢幕）完全維持原本的冒險插畫風，兩邊共用同一份資料
+const DESK_QUERY = "(min-width: 1024px)";
+let deskMedia = null;
+try { deskMedia = window.matchMedia(DESK_QUERY); } catch (e) { /* 不支援就一律用手機版 */ }
+function isDesk() { return !!(deskMedia && deskMedia.matches); }
+const DESK_TITLES = { home: "總覽", records: "明細", accounts: "帳戶與對帳", plan: "規劃", stocks: "股票", settings: "設定" };
+
+function kpi(label, value, cls = "", sub = "") {
+  return `<div class="kpi"><small>${label}</small><b class="num ${cls}">${value}</b>${sub ? `<span class="kpi-sub">${sub}</span>` : ""}</div>`;
+}
+
+const TYPE_LABEL = { expense: "支出", income: "收入", transfer: "轉帳" };
+
+// 記帳紀錄表格
+function txTable(list, opts = {}) {
+  if (!list.length) return `<div class="empty">${opts.empty || "沒有紀錄。"}</div>`;
+  const rows = list.map(t => {
+    let type, cat, acc, cls, sign, color;
+    if (t.type === "trade") {
+      const buy = t.side === "buy";
+      type = buy ? "買進" : "賣出";
+      cat = `${esc(t.code)} ${esc(t.name || "")} <small class="muted">${sharesText(t.shares)} @ ${priceText(t.price)}</small>`;
+      acc = t.accountId ? esc(accountName(t.accountId)) : `<span class="muted">未連動</span>`;
+      cls = "transfer"; sign = buy ? "−" : "+";
+      color = (stocks.find(x => x.id === t.stockId) || {}).color || STOCK_COLORS[0];
+    } else {
+      const isTr = t.type === "transfer";
+      type = isTr ? (t.alloc ? "分配" : "轉帳") : TYPE_LABEL[t.type];
+      cat = isTr ? (t.alloc ? "資金分配" : "轉帳") : esc(t.category);
+      acc = isTr ? `${esc(accountName(t.accountId))} → ${esc(accountName(t.toAccountId))}` : esc(accountName(t.accountId));
+      cls = t.type === "income" ? "income" : isTr ? "transfer" : "expense";
+      sign = t.type === "income" ? "+" : isTr ? "" : "−";
+      color = isTr ? "#c9ced8" : catInfo(t.category).color;
+    }
+    const tags = (t.pending ? `<span class="pill pill-soon">待確認</span>` : "")
+      + (t.applePay ? `<span class="tag">Apple Pay</span>` : "")
+      + (t.ledgerId ? `<span class="tag">分帳</span>` : "")
+      + (t.adjust ? `<span class="tag">對帳調整</span>` : "");
+    const note = t.note && !(t.alloc && t.note === "資金分配") ? esc(t.note) : "";
+    return `<tr data-action="edit-tx" data-id="${t.id}" tabindex="0">
+      <td class="num nowrap">${opts.noDate ? "" : md(t.date)}${t.time ? ` <small class="muted">${esc(t.time)}</small>` : ""}</td>
+      <td><span class="type-chip t-${cls}">${type}</span></td>
+      <td><span class="cdot" style="background:${color}"></span>${cat}</td>
+      <td class="ellipsis">${acc}</td>
+      <td class="ellipsis">${note} ${tags}</td>
+      <td class="num right ${cls} nowrap">${sign}${money(t.amount)}</td>
+    </tr>`;
+  }).join("");
+  return `<div class="table-wrap"><table class="dtable tx-table">
+    <thead><tr><th>日期</th><th>類型</th><th>分類／項目</th><th>帳戶</th><th>備註</th><th class="right">金額</th></tr></thead>
+    <tbody>${rows}</tbody>
+  </table></div>`;
+}
+
+// ---- 總覽 ----
+function deskHome() {
+  const net = accounts.reduce((s, a) => s + balanceOf(a), 0);
+  const bankTotal = banks().reduce((s, a) => s + balanceOf(a), 0);
+  const cardOwed = cards().reduce((s, c) => s + cardInfo(c).owed, 0);
+  const ym = todayStr().slice(0, 7);
+  const month = transactions.filter(t => t.date.startsWith(ym));
+  const inc = sumBy(month, "income"), out = sumBy(month, "expense");
+  const sv = stockValue();
+
+  let h = `<div class="kpi-row">
+    ${kpi("淨資產", money(net), net < 0 ? "expense" : "")}
+    ${kpi("銀行存款", money(bankTotal))}
+    ${kpi("信用卡待繳", money(cardOwed), cardOwed > 0 ? "expense" : "")}
+    ${kpi("本月收入", money(inc), "income")}
+    ${kpi("本月支出", money(out), "expense", `結餘 ${money(inc - out)}`)}
+    ${sv > 0 ? kpi("股票市值", money(sv), "", "另計，不含淨資產") : ""}
+  </div>`;
+
+  const recent = sortedTx(transactions).slice(0, 12);
+  h += `<div class="desk-grid g-main">
+    <div class="col">
+      <section class="card">
+        <div class="sec-head"><h2>最近紀錄</h2>${transactions.length ? `<button class="link" data-action="tab" data-tab="records">查看全部明細 ›</button>` : ""}</div>
+        ${txTable(recent, { empty: "還沒有紀錄。按右上角「記一筆」開始。" })}
+      </section>
+      ${viewWeek()}
+    </div>
+    <div class="col">
+      ${viewReminders() || `<section class="card"><h2>提醒</h2><p class="small muted">目前沒有需要處理的事項。</p></section>`}
+      ${accountsMini()}
+      ${viewLedgerHome()}
+    </div>
+  </div>`;
+  h += `<div class="desk-reports">${viewReports()}</div>`;
+  return h;
+}
+
+function accountsMini() {
+  if (!accounts.length) return "";
+  return `<section class="card">
+    <div class="sec-head"><h2>帳戶餘額</h2><button class="link" data-action="tab" data-tab="accounts">管理 ›</button></div>
+    ${accounts.map(a => {
+      const b = a.kind === "card" ? -cardInfo(a).owed : balanceOf(a);
+      return `<div class="kv"><span><span class="cdot" style="background:${a.color}"></span>${esc(a.bank)}${a.kind === "card" ? ` <small class="muted">信用卡待繳</small>` : ""}</span>
+        <b class="num ${b < 0 ? "expense" : ""}">${money(b)}</b></div>`;
+    }).join("")}
+  </section>`;
+}
+
+// ---- 明細 ----
+function deskRecords() {
+  const accFilter = ui.filterAccount === "all" ? null : Number(ui.filterAccount);
+  const q = (ui.query || "").trim().toLowerCase();
+  const monthList = transactions.filter(t => t.date.slice(0, 7) === ui.month);
+  const list = sortedTx(monthList.filter(t =>
+    (ui.filterType === "all" || (ui.filterType === "pending" ? t.pending : t.type === ui.filterType)) &&
+    (accFilter === null || t.accountId === accFilter || t.toAccountId === accFilter) &&
+    (!ui.filterCat || t.category === ui.filterCat) &&
+    (!q || [t.note, t.category, t.code, t.name, t.merchant, accountName(t.accountId), t.toAccountId ? accountName(t.toAccountId) : "", String(t.amount)]
+      .some(v => v && String(v).toLowerCase().includes(q)))
+  ));
+
+  const typeOptions = [["all", "全部類型"], ["expense", "支出"], ["income", "收入"], ["transfer", "轉帳"], ["trade", "股票買賣"], ["pending", "待確認"]]
+    .map(([v, l]) => `<option value="${v}" ${ui.filterType === v ? "selected" : ""}>${l}</option>`).join("");
+  const accOptions = accounts.map(a => `<option value="${a.id}" ${String(ui.filterAccount) === String(a.id) ? "selected" : ""}>${esc(a.bank)}</option>`).join("");
+
+  // 本月分類支出（點一下篩選）
+  const byCat = {};
+  for (const t of monthList.filter(x => x.type === "expense")) byCat[t.category] = (byCat[t.category] || 0) + t.amount;
+  const cats = Object.entries(byCat).sort((a, b) => b[1] - a[1]);
+  const top = cats.length ? cats[0][1] : 1;
+  const outAll = sumBy(monthList, "expense");
+
+  let h = `<div class="toolbar">
+    ${monthNav(ui.month, "month")}
+    <div class="toolbar-filters">
+      <input id="flt-q" type="search" placeholder="搜尋備註、分類、金額…" value="${esc(ui.query || "")}" aria-label="搜尋">
+      <select id="flt-type" aria-label="類型">${typeOptions}</select>
+      <select id="flt-acc" aria-label="帳戶"><option value="all">全部帳戶</option>${accOptions}</select>
+      ${ui.filterCat || q || ui.filterType !== "all" || ui.filterAccount !== "all" ? `<button class="btn-sm" data-action="desk-clear-filter">清除篩選</button>` : ""}
+    </div>
+  </div>`;
+  h += `<div class="kpi-row">
+    ${kpi("收入", money(sumBy(list, "income")), "income")}
+    ${kpi("支出", money(sumBy(list, "expense")), "expense")}
+    ${kpi("結餘", money(sumBy(list, "income") - sumBy(list, "expense")))}
+    ${kpi("筆數", list.length + " 筆")}
+  </div>`;
+  h += `<div class="desk-grid g-main">
+    <section class="card">
+      <div class="sec-head"><h2>${ymLabel(ui.month)}${ui.filterCat ? ` · ${esc(ui.filterCat)}` : ""}</h2><small class="muted">點一列可以編輯</small></div>
+      ${txTable(list, { empty: "這個月沒有符合的紀錄。" })}
+    </section>
+    <section class="card">
+      <div class="sec-head"><h2>分類支出</h2><small class="muted">點分類篩選</small></div>
+      ${cats.length ? cats.map(([c, v]) => `<button class="cat-bar ${ui.filterCat === c ? "on" : ""}" data-action="desk-cat" data-cat="${esc(c)}">
+          <span class="kv"><span><span class="cdot" style="background:${catInfo(c).color}"></span>${esc(c)}</span><span class="num">${money(v)} <small class="muted">${Math.round(v / outAll * 100)}%</small></span></span>
+          <span class="meter"><i style="width:${v / top * 100}%;background:${catInfo(c).color}"></i></span>
+        </button>`).join("") : `<p class="small muted">這個月沒有支出。</p>`}
+    </section>
+  </div>`;
+  return h;
+}
+
+// ---- 帳戶與對帳 ----
+function deskAccounts() {
+  const bs = banks(), cs = cards();
+  let left = `<section class="card">
+    <div class="sec-head"><h2>銀行帳戶</h2><button class="btn-sm" data-action="add-account">＋ 新增帳戶</button></div>
+    ${bs.length ? `<div class="table-wrap"><table class="dtable">
+      <thead><tr><th>帳戶</th><th>用途</th><th class="right">餘額</th><th class="right">扣掉卡費後可用</th></tr></thead>
+      <tbody>${bs.map(a => `<tr data-action="edit-account" data-id="${a.id}" tabindex="0">
+        <td><span class="cdot" style="background:${a.color}"></span><b>${esc(a.bank)}</b></td>
+        <td>${a.purpose ? `<span class="tag">${esc(a.purpose)}</span>` : `<span class="muted">—</span>`}</td>
+        <td class="num right">${money(balanceOf(a))}</td>
+        <td class="num right ${availableOf(a) < 0 ? "expense" : "muted"}">${linkedCards(a).length ? money(availableOf(a)) : "—"}</td>
+      </tr>`).join("")}</tbody>
+      <tfoot><tr><td colspan="2">合計</td><td class="num right">${money(bs.reduce((s, a) => s + balanceOf(a), 0))}</td><td class="num right">${money(bs.reduce((s, a) => s + availableOf(a), 0))}</td></tr></tfoot>
+    </table></div>` : `<div class="empty">還沒有銀行帳戶。</div>`}
+  </section>`;
+
+  left += `<section class="card">
+    <div class="sec-head"><h2>信用卡</h2><button class="btn-sm" data-action="add-card">＋ 新增信用卡</button></div>
+    ${cs.length ? `<div class="table-wrap"><table class="dtable">
+      <thead><tr><th>卡片</th><th class="right">未出帳</th><th class="right">本期應繳</th><th>繳款截止</th><th>扣款帳戶</th><th></th></tr></thead>
+      <tbody>${cs.map(c => {
+        const i = cardInfo(c);
+        return `<tr data-action="edit-account" data-id="${c.id}" tabindex="0">
+          <td><span class="cdot" style="background:${c.color}"></span><b>${esc(c.bank)}</b><br><small class="muted">結帳 ${c.statementDay} 號 · 繳款 ${c.dueDay} 號${c.limit > 0 ? ` · 額度用了 ${Math.round(Math.min(1, i.owed / c.limit) * 100)}%` : ""}</small></td>
+          <td class="num right">${money(i.unbilled)}</td>
+          <td class="num right ${i.billed > 0 ? "expense" : ""}">${money(i.billed)}</td>
+          <td class="num">${i.billed > 0 ? md(i.due) : "—"}</td>
+          <td>${esc(accountName(c.payAccountId))}</td>
+          <td class="right">${i.billed > 0 ? `<button class="btn-sm primary" data-action="pay-card" data-id="${c.id}">繳費</button>` : ""}</td>
+        </tr>`;
+      }).join("")}</tbody>
+    </table></div>` : `<div class="empty">還沒有信用卡。</div>`}
+  </section>`;
+
+  left += `<section class="card">
+    <div class="sec-head"><h2>每月資金分配</h2><button class="btn-sm" data-action="edit-plan">${plan.length ? "編輯方案" : "＋ 設定方案"}</button></div>
+    ${plan.length ? `${plan.map(p => `<div class="kv"><span><span class="cdot" style="background:${findAccount(p.accountId)?.color || "#999"}"></span>${esc(accountName(p.accountId))}</span>
+        <b class="num">${p.mode === "percent" ? `剩餘的 ${p.value}%` : money(p.value)}</b></div>`).join("")}
+      <div class="kv"><span class="small muted">${allocatedThisMonth() ? "本月已經分配過了。" : "本月還沒有分配。"}</span><button class="btn-sm primary" data-action="allocate">立即分配</button></div>`
+      : `<p class="small muted">設定好方案後，每次收到薪水就能一鍵分到各帳戶。</p>`}
+  </section>`;
+
+  return `<div class="desk-grid g-half"><div class="col">${left}</div><div class="col">${viewChecks()}${lastCheckCard()}</div></div>`;
+}
+
+// 最近一次資金確認的明細（含計算機算式）
+function lastCheckCard() {
+  const c = [...checks].sort((a, b) => b.date !== a.date ? b.date.localeCompare(a.date) : b.id - a.id)[0];
+  if (!c) return "";
+  return `<section class="card">
+    <div class="sec-head"><h2>上次確認明細</h2><small class="muted">${c.date.replaceAll("-", "/")}</small></div>
+    <div class="table-wrap"><table class="dtable">
+      <thead><tr><th>帳戶</th><th class="right">記帳本</th><th class="right">實際</th><th class="right">差額</th></tr></thead>
+      <tbody>${c.items.map(i => `<tr>
+        <td>${esc(i.name)}${i.kind === "card" ? ` <small class="muted">待繳</small>` : ""}${i.calc ? calcSummaryHtml(i.calc) : ""}</td>
+        <td class="num right">${money(i.book)}</td>
+        <td class="num right">${money(i.actual)}</td>
+        <td class="num right ${i.diff === 0 ? "muted" : "expense"}">${i.diff === 0 ? "相符" : (i.diff > 0 ? "+" : "") + money(i.diff)}</td>
+      </tr>`).join("")}</tbody>
+    </table></div>
+  </section>`;
+}
+
+// ---- 股票 ----
+function deskStocks() {
+  if (ui.stockReorder) return viewStocks();
+  const list = sortedStocks();
+  let mv = 0, cost = 0, day = 0, realized = 0, totalCost = 0;
+  const pos = {};
+  for (const st of list) {
+    const p = position(st);
+    pos[st.id] = p;
+    realized += p.realized;
+    totalCost += p.cost;
+    const q = quotes[st.code];
+    if (!p.shares || !q) continue;
+    mv += p.shares * q.price;
+    cost += p.cost;
+    if (q.prev) day += p.shares * (q.price - q.prev);
+  }
+  const pl = mv - cost;
+  const signCls = v => v > 0 ? "up" : v < 0 ? "down" : "";
+  const signed = v => (v > 0 ? "+" : "") + money(v);
+  const src = [...new Set(list.map(st => quotes[st.code]?.source).filter(Boolean))].join("、");
+
+  let h = `<div class="kpi-row">
+    ${kpi("總市值", money(mv))}
+    ${kpi("總成本", money(totalCost))}
+    ${kpi("未實現損益", signed(pl), signCls(pl), cost > 0 ? `${pl >= 0 ? "+" : "−"}${Math.abs(pl / cost * 100).toFixed(2)}%` : "")}
+    ${kpi("今日漲跌", signed(day), signCls(day))}
+    ${kpi("已實現損益", signed(realized), signCls(realized))}
+  </div>`;
+
+  const rows = list.map(st => {
+    const q = quotes[st.code];
+    const p = pos[st.id];
+    const ch = changeText(q);
+    const value = q && p.shares ? p.shares * q.price : 0;
+    const gain = q && p.shares ? value - p.cost : 0;
+    const alerts = alertsOf(st);
+    const hit = alerts.some(a => q && (a.side === "buy" ? q.price <= a.price : q.price >= a.price));
+    const alertText = alerts.map(a => {
+      const on = q && (a.side === "buy" ? q.price <= a.price : q.price >= a.price);
+      return `<span class="pill ${on ? (a.side === "buy" ? "pill-done" : "pill-due") : ""}">${a.side === "buy" ? "買" : "賣"} ${priceText(a.price)}</span>`;
+    }).join(" ");
+    return `<tr class="${hit ? "is-hit" : ""}" data-action="edit-stock" data-id="${st.id}" tabindex="0">
+      <td><span class="code-badge num" style="background:${st.color || STOCK_COLORS[0]}">${esc(st.code)}</span></td>
+      <td><b>${esc(stockName(st))}</b><br><small class="muted">${esc(q?.market || "台股")}${q?.time ? " · " + esc(q.time) : ""}</small></td>
+      <td class="num right"><b>${q ? priceText(q.price) : "—"}</b></td>
+      <td class="num right ${ch.cls} nowrap">${ch.text}</td>
+      <td class="num right">${p.shares ? sharesText(p.shares) : "—"}</td>
+      <td class="num right">${p.shares ? priceText(Math.round(p.avg * 100) / 100) : "—"}</td>
+      <td class="num right">${q && p.shares ? money(value) : "—"}</td>
+      <td class="num right ${signCls(gain)}">${q && p.shares ? signed(gain) + (p.cost > 0 ? `<br><small>${gain >= 0 ? "+" : "−"}${Math.abs(gain / p.cost * 100).toFixed(2)}%</small>` : "") : "—"}</td>
+      <td>${alertText || `<span class="muted">—</span>`}</td>
+      <td class="right nowrap">
+        <button class="btn-sm primary" data-action="trade-buy" data-id="${st.id}">買進</button>
+        <button class="btn-sm" data-action="trade-sell" data-id="${st.id}" ${p.shares > 0 ? "" : "disabled"}>賣出</button>
+      </td>
+    </tr>`;
+  }).join("");
+
+  h += `<section class="card">
+      <div class="sec-head"><h2>股票清單 <small>${list.length} 檔</small></h2>
+        <span class="nav">
+          <button class="btn-sm" data-action="refresh-quotes" ${quoteState.busy ? "disabled" : ""}>${quoteState.busy ? "更新中…" : "更新股價"}</button>
+          ${list.length > 1 ? `<button class="btn-sm" data-action="stock-reorder">調整順序</button>` : ""}
+          <button class="btn-sm primary" data-action="add-stock">＋ 新增股票</button>
+        </span>
+      </div>
+      ${quoteState.error ? `<p class="small expense">${esc(quoteState.error)}</p>` : ""}
+      ${list.length ? `<div class="table-wrap"><table class="dtable stock-table">
+        <thead><tr><th>代號</th><th>名稱</th><th class="right">現價</th><th class="right">漲跌</th><th class="right">持有</th><th class="right">均價</th><th class="right">市值</th><th class="right">未實現損益</th><th>到價提醒</th><th></th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table></div>` : `<div class="empty">輸入股票代號，例如 2330、0050，就能追蹤即時股價。</div>`}
+      <p class="small muted">${quoteState.at ? "股價更新 " + timeText(new Date(quoteState.at).toISOString()) : "還沒查詢過股價"}${src ? " · " + esc(src) : ""} · ${marketOpen() ? "交易時間每 30 秒自動更新" : "目前非交易時間"} · 漲紅跌綠</p>
+    </section>
+    <div class="desk-grid g-half"><div class="col">${viewStockAccount()}</div></div>`;
+  return h;
 }
 
 // ========== 6. 彈出表單 ==========
@@ -3991,6 +4301,8 @@ document.addEventListener("click", e => {
     case "ledger-exit": ui.ledger = null; closeSheet(); window.scrollTo(0, 0); render(); break;
     case "open-ledger": enterLedger(id); break;
     case "add-ledger": openLedgerForm(null); break;
+    case "desk-cat": ui.filterCat = ui.filterCat === el.dataset.cat ? "" : el.dataset.cat; render(); break;
+    case "desk-clear-filter": ui.filterCat = ""; ui.query = ""; ui.filterType = "all"; ui.filterAccount = "all"; render(); break;
     case "edit-ledger": openLedgerForm(findLedger(id)); break;
     case "edit-ledger-item": {
       const it = ledgerItems.find(x => x.id === id);
@@ -4085,7 +4397,26 @@ document.addEventListener("change", e => {
 
 document.addEventListener("keydown", e => {
   if (e.key === "Escape" && !$("sheet-layer").hidden) dismissSheet();
+  // 電腦版表格：選到一列按 Enter 等於點它
+  if (e.key === "Enter" && e.target.matches && e.target.matches("tr[data-action]")) e.target.click();
 });
+
+// 電腦版明細的搜尋：邊打邊篩選
+document.addEventListener("input", e => {
+  if (e.target.id !== "flt-q") return;
+  ui.query = e.target.value;
+  const pos = e.target.selectionStart;
+  render();
+  const box = $("flt-q");
+  if (box) { box.focus(); try { box.setSelectionRange(pos, pos); } catch (err) { /* 不支援就算了 */ } }
+});
+
+// 視窗變寬變窄時，切換電腦版／手機版
+if (deskMedia) {
+  const onDeskChange = () => render();
+  if (deskMedia.addEventListener) deskMedia.addEventListener("change", onDeskChange);
+  else if (deskMedia.addListener) deskMedia.addListener(onDeskChange);
+}
 
 // ========== 9. 啟動 ==========
 document.querySelectorAll("[data-icon]").forEach(el => { el.innerHTML = icon(el.dataset.icon); });
