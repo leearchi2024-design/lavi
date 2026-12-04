@@ -2734,6 +2734,8 @@ function notifyTargets() {
 }
 
 // ---------- 持股計算：期初持股 + 每一筆買賣紀錄 ----------
+// 手動修正（st.snap）：某個時間點直接把持股改成券商 App 上的數字，
+// 那之前的買賣不再影響股數和成本（已實現損益保留），之後的買賣照常計算
 // 買賣紀錄存在記帳紀錄裡（type: "trade"），所以會影響帳戶餘額、出現在明細
 // 買進 amount = 實付（成交金額 + 手續費）；賣出 amount = 實收（成交金額 − 手續費 − 交易稅）
 function tradesOf(st) {
@@ -2743,12 +2745,18 @@ function tradesOf(st) {
 }
 
 // 平均成本法：賣出時用當時的平均成本計算已實現損益
+function tradeKey(t) { return t.date + " " + (t.time || "00:00"); }
+function nowKey() { const d = new Date(); return `${toStr(d)} ${pad(d.getHours())}:${pad(d.getMinutes())}`; }
+
 function position(st, excludeId) {
   let shares = Number(st.shares) || 0;
   let cost = shares * (Number(st.cost) || 0);
   let realized = 0;
+  let snapped = !st.snap;
+  const applySnap = () => { shares = Number(st.snap.shares) || 0; cost = shares * (Number(st.snap.avg) || 0); snapped = true; };
   for (const t of tradesOf(st)) {
     if (t.id === excludeId) continue;
+    if (!snapped && tradeKey(t) > st.snap.at) applySnap();
     if (t.side === "buy") {
       shares += t.shares;
       cost += t.amount;
@@ -2760,6 +2768,7 @@ function position(st, excludeId) {
       realized += t.amount - avg * out;
     }
   }
+  if (!snapped) applySnap();
   if (shares <= 0) { shares = 0; cost = 0; }
   return { shares, cost, avg: shares ? cost / shares : 0, realized };
 }
@@ -3005,6 +3014,9 @@ function openStockForm(st) {
   let notFound = "";   // 查不到的代號；按第二次儲存仍可加入
   const trades = st ? tradesOf(st).reverse() : [];
   const p = st ? position(st) : null;
+  const curShares = p ? p.shares : 0;
+  const curAvg = p && p.shares ? Math.round(p.avg * 100) / 100 : 0;
+  const curTotal = st ? (p && p.shares ? Math.round(p.cost) : 0) : 0;
 
   openSheet(st ? `${st.code} ${stockName(st)}` : "新增股票", `<form id="stock-form" novalidate>
     <div class="form-row">
@@ -3023,13 +3035,15 @@ function openStockForm(st) {
       <button type="button" class="btn-sm" id="f-add-alert">＋ 新增提醒</button>
     </div>
 
-    <details class="init-box" ${x.shares > 0 ? "open" : ""}>
-      <summary>期初持股（開始記帳前就有的）</summary>
+    <details class="init-box" ${curShares > 0 || !st ? "open" : ""}>
+      <summary>目前持股</summary>
       <div class="form-row">
-        ${field("股數（1 張 = 1000 股）", `<input id="f-shares" type="number" inputmode="numeric" min="0" step="1" value="${x.shares || ""}" placeholder="沒有就留空">`)}
-        ${field("平均成本（每股）", `<input id="f-cost" type="number" inputmode="decimal" min="0" step="any" value="${x.cost || ""}" placeholder="例如 850">`)}
+        ${field("股數（1 張 = 1000 股）", `<input id="f-shares" type="number" inputmode="numeric" min="0" step="1" value="${curShares || ""}" placeholder="沒有就留空">`)}
+        ${field("總成本（含手續費）", `<input id="f-total-cost" type="number" inputmode="decimal" min="0" step="any" value="${curTotal || ""}" placeholder="例如 24534">`)}
       </div>
-      <p class="small muted">之後的買進、賣出請用股票卡片上的「買進」「賣出」記錄，會記下時間並連動帳戶。</p>
+      <p class="small" id="f-avg-text"></p>
+      <p class="small muted">${st ? "和券商 App 不一樣時，直接改成 App 上的股數和總成本，按儲存就會修正。" : "現在持有的股數和平均成本，沒有就留空。"}之後的買進、賣出請用「買進」「賣出」記錄，會記下時間並連動帳戶。</p>
+      ${st && st.snap ? `<p class="small muted">上次手動修正：${md(st.snap.at.slice(0, 10))} ${st.snap.at.slice(11)} 改為 ${sharesText(st.snap.shares)}，總成本 ${money(st.snap.shares * st.snap.avg)}</p>` : ""}
     </details>
 
     ${field("備註", `<input id="f-note" value="${esc(x.note)}" placeholder="例如：長期存股" maxlength="30">`)}
@@ -3051,6 +3065,14 @@ function openStockForm(st) {
       document.querySelectorAll("#stock-form .swatch").forEach(y => y.setAttribute("aria-pressed", y === b));
     };
   });
+  // 總成本 ÷ 股數 = 平均每股成本
+  const showAvg = () => {
+    const sh = Number($("f-shares").value) || 0, tc = Number($("f-total-cost").value) || 0;
+    $("f-avg-text").textContent = sh > 0 && tc > 0 ? `平均每股成本 ${priceText(Math.round(tc / sh * 100) / 100)}` : "";
+  };
+  $("f-shares").oninput = showAvg;
+  $("f-total-cost").oninput = showAvg;
+  showAvg();
   const bindAlertRows = () => document.querySelectorAll("#alert-list .al-del").forEach(b => { b.onclick = () => b.closest(".alert-row").remove(); });
   bindAlertRows();
   $("f-add-alert").onclick = () => {
@@ -3102,9 +3124,11 @@ function openStockForm(st) {
       return showErr(`查不到 ${code} 的股價。確定代號沒錯的話，再按一次「儲存」仍會加入。`);
     }
     const shares = Number($("f-shares").value) || 0;
-    const cost = Number($("f-cost").value) || 0;
-    if (shares < 0 || cost < 0) return showErr("數字不能是負的。");
-    if (shares > 0 && !cost) return showErr("有期初持股的話，請填平均成本，才能算損益。");
+    const totalCost = Number($("f-total-cost").value) || 0;
+    const cost = shares > 0 ? totalCost / shares : 0;   // 存成平均每股成本
+    if (shares < 0 || totalCost < 0) return showErr("數字不能是負的。");
+    if (!Number.isInteger(shares)) return showErr("股數請填整數。");
+    if (shares > 0 && !totalCost) return showErr("有持股的話，請填總成本，才能算損益。");
 
     const alerts = [];
     for (const row of document.querySelectorAll("#alert-list .alert-row")) {
@@ -3115,7 +3139,15 @@ function openStockForm(st) {
     }
 
     const name = $("f-name").value.trim() || quotes[code]?.name || code;
-    const data = { code, name, shares, cost, color, alerts, note: $("f-note").value.trim() };
+    const data = { code, name, color, alerts, note: $("f-note").value.trim() };
+    let fixed = false;
+    if (!st || !trades.length) {
+      Object.assign(data, { shares, cost: shares ? cost : 0 });   // 沒有買賣紀錄：目前持股就是起始持股
+      if (st) delete st.snap;
+    } else if (shares !== curShares || Math.abs(totalCost - curTotal) >= 1) {
+      data.snap = { at: nowKey(), shares, avg: shares ? cost : 0 };   // 有買賣紀錄：記下這次手動修正
+      fixed = true;
+    }
     if (st) {
       Object.assign(st, data);
       delete st.target;
@@ -3125,7 +3157,7 @@ function openStockForm(st) {
       const maxOrder = stocks.reduce((m, y) => Math.max(m, y.order ?? -1), -1);
       stocks.push(Object.assign({ id: uid(), order: maxOrder + 1 }, data));
     }
-    afterChange(st ? "已更新" : "已加入股票清單");
+    afterChange(fixed ? `已修正持股為 ${sharesText(shares)}，總成本 ${money(totalCost)}` : st ? "已更新" : "已加入股票清單");
     fetchQuotes(true);
   });
 }
