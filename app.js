@@ -375,7 +375,39 @@ function computeAllocation(amount) {
 
 function allocatedThisMonth() {
   const ym = todayStr().slice(0, 7);
-  return transactions.some(t => t.type === "transfer" && t.alloc && t.date.startsWith(ym));
+  return !!lastAllocation(ym) || transactions.some(t => t.type === "transfer" && t.alloc && t.date.startsWith(ym));
+}
+function lastAllocation(ym) {
+  const log = (appSettings.allocLog || []).filter(x => !ym || x.date.startsWith(ym));
+  return log.length ? log[log.length - 1] : null;
+}
+
+// 分配方案的說明（手機版、電腦版共用）
+function planSummaryHtml(dotCls) {
+  const pct = plan.filter(p => p.mode === "percent").reduce((s, p) => s + p.value, 0);
+  const fixed = plan.filter(p => p.mode === "fixed").reduce((s, p) => s + p.value, 0);
+  const last = lastAllocation(todayStr().slice(0, 7));
+  let h = plan.map(p => `<div class="kv">
+      <span><span class="${dotCls}" style="background:${findAccount(p.accountId)?.color || "#999"}"></span>${esc(accountName(p.accountId))}</span>
+      <b class="num">${p.mode === "percent" ? `剩下金額的 ${p.value}%` : `固定 ${money(p.value)}`}</b>
+    </div>`).join("");
+  const notes = [];
+  if (fixed) notes.push(`固定金額 ${money(fixed)} 先分`);
+  if (pct) notes.push(`剩下的錢分出 ${pct}%`);
+  if (pct < 100) notes.push(`沒分出去的${pct ? ` ${100 - pct}%` : "錢"}留在入帳帳戶`);
+  h += `<p class="small muted">${notes.join("，")}。</p>`;
+  if (last) {
+    h += `<div class="card inset alloc-last">
+      <div class="kv"><b>本月 ${md(last.date)} 已分配 ${money(last.amount)}</b><span class="pill pill-done">完成</span></div>
+      ${last.rows.map(r => `<div class="kv small"><span>${esc(accountName(r.accountId))}</span><span class="num">${r.accountId === last.src ? "留在原帳戶 " : ""}${money(r.amount)}</span></div>`).join("")}
+      <div class="kv small"><span>留在 ${esc(accountName(last.src))}</span><span class="num">${money(last.stay)}</span></div>
+    </div>`;
+  } else if (allocatedThisMonth()) {
+    h += `<p class="small muted">本月已經分配過了。</p>`;
+  } else {
+    h += `<p class="small muted">本月還沒有分配。</p>`;
+  }
+  return h;
 }
 
 // ========== 5. 畫面 ==========
@@ -677,12 +709,8 @@ function viewAccounts() {
     h += `<div class="empty">設定好方案後，每次收到薪水就能一鍵分到各帳戶。</div>`;
   } else {
     h += `<div class="card">
-      ${plan.map(p => `<div class="kv">
-        <span><span class="dot" style="background:${findAccount(p.accountId)?.color || "#999"}"></span>${esc(accountName(p.accountId))}</span>
-        <b class="num">${p.mode === "percent" ? `剩餘的 ${p.value}%` : money(p.value)}</b>
-      </div>`).join("")}
-      <p class="small muted">${allocatedThisMonth() ? "本月已經分配過了。" : "本月還沒有分配。"}</p>
-      <button class="btn-primary" data-action="allocate">立即分配</button>
+      ${planSummaryHtml("dot")}
+      <button class="btn-primary" data-action="allocate">${allocatedThisMonth() ? "再分配一次" : "立即分配"}</button>
     </div>`;
   }
   h += `</section>`;
@@ -1232,9 +1260,8 @@ function deskAccounts() {
 
   left += `<section class="card">
     <div class="sec-head"><h2>每月資金分配</h2><button class="btn-sm" data-action="edit-plan">${plan.length ? "編輯方案" : "＋ 設定方案"}</button></div>
-    ${plan.length ? `${plan.map(p => `<div class="kv"><span><span class="cdot" style="background:${findAccount(p.accountId)?.color || "#999"}"></span>${esc(accountName(p.accountId))}</span>
-        <b class="num">${p.mode === "percent" ? `剩餘的 ${p.value}%` : money(p.value)}</b></div>`).join("")}
-      <div class="kv"><span class="small muted">${allocatedThisMonth() ? "本月已經分配過了。" : "本月還沒有分配。"}</span><button class="btn-sm primary" data-action="allocate">立即分配</button></div>`
+    ${plan.length ? `${planSummaryHtml("cdot")}
+      <div class="kv"><span></span><button class="btn-sm primary" data-action="allocate">${allocatedThisMonth() ? "再分配一次" : "立即分配"}</button></div>`
       : `<p class="small muted">設定好方案後，每次收到薪水就能一鍵分到各帳戶。</p>`}
   </section>`;
 
@@ -1752,20 +1779,50 @@ function openPlanForm() {
         <input class="p-val" type="number" min="0" step="any" value="${p.value}" placeholder="0" aria-label="${esc(a.bank)} 數值">
       </div>`;
     }).join("")}
+    <div class="card inset" id="plan-sum"></div>
     ${formActions(false)}
   </form>`);
+
+  // 即時算出：例如收到 50,000 會怎麼分
+  function summary() {
+    const rows = [...document.querySelectorAll("#plan-form .plan-row")].map(row => ({
+      id: Number(row.dataset.id), mode: row.querySelector(".p-mode").value, value: Number(row.querySelector(".p-val").value) || 0
+    })).filter(r => r.mode !== "none" && r.value > 0);
+    const fixed = rows.filter(r => r.mode === "fixed").reduce((s, r) => s + r.value, 0);
+    const pct = rows.filter(r => r.mode === "percent").reduce((s, r) => s + r.value, 0);
+    const sample = Math.max(50000, Math.ceil(fixed / 10000) * 10000 + 10000);
+    const rest = Math.max(0, sample - fixed);
+    $("plan-sum").innerHTML = rows.length ? `<b class="small">例如收到 ${money(sample)}：</b>
+      ${rows.map(r => `<div class="kv small"><span>${esc(accountName(r.id))}</span><span class="num">${money(r.mode === "fixed" ? r.value : Math.floor(rest * r.value / 100))}</span></div>`).join("")}
+      <div class="kv small total"><span>留在入帳帳戶</span><span class="num">${money(sample - fixed - rows.filter(r => r.mode === "percent").reduce((s, r) => s + Math.floor(rest * r.value / 100), 0))}</span></div>
+      <p class="small ${pct > 100 ? "expense" : "muted"}">百分比合計 ${pct}%${pct > 100 ? "，超過 100% 了" : ""}</p>`
+      : `<p class="small muted">每個帳戶選「固定金額」或「百分比」，再填數字。</p>`;
+  }
+  document.querySelectorAll("#plan-form .plan-row").forEach(row => {
+    const mode = row.querySelector(".p-mode"), val = row.querySelector(".p-val");
+    val.oninput = () => {
+      // 有填數字但還是「不分配」→ 自動幫忙選：100 以下當百分比，以上當固定金額
+      if (mode.value === "none" && Number(val.value) > 0) mode.value = Number(val.value) <= 100 ? "percent" : "fixed";
+      summary();
+    };
+    mode.onchange = summary;
+  });
+  summary();
 
   bindSave("plan-form", () => {
     const next = [];
     let pct = 0;
+    let missing = "";
     document.querySelectorAll("#plan-form .plan-row").forEach(row => {
       const mode = row.querySelector(".p-mode").value;
       const value = Number(row.querySelector(".p-val").value) || 0;
+      if (mode === "none" && value > 0) missing = accountName(Number(row.dataset.id));
       if (mode !== "none" && value > 0) {
         next.push({ accountId: Number(row.dataset.id), mode, value });
         if (mode === "percent") pct += value;
       }
     });
+    if (missing) return showErr(`「${missing}」有填數字，但分配方式是「不分配」，請選固定金額或百分比。`);
     if (pct > 100) return showErr(`百分比加起來是 ${pct}%，不能超過 100%。`);
     plan = next;
     afterChange("已儲存分配方案");
@@ -1815,7 +1872,21 @@ function openAllocate(sourceId, amount) {
       transactions.push({ id: uid() + n, type: "transfer", amount: x.amount, accountId: src, toAccountId: x.accountId, date, note: "資金分配", alloc: true });
       n++;
     }
-    afterChange(n ? `已分配到 ${n} 個帳戶` : "沒有需要轉出的金額");
+    const stay = r.left + r.rows.filter(x => x.accountId === src).reduce((s, x) => s + x.amount, 0);
+    const entry = { date, amount: amt, src, stay, rows: r.rows.map(x => ({ accountId: x.accountId, amount: x.amount })) };
+    appSettings.allocLog = [...(appSettings.allocLog || []), entry].slice(-12);
+    persist();
+    render();
+    // 分配完成畫面：清楚列出每個帳戶分到多少
+    openSheet("分配完成", `<div class="stack">
+      <p class="small">${md(date)} 從 ${esc(accountName(src))} 分配 ${money(amt)}${n ? `，記了 ${n} 筆轉帳` : ""}。</p>
+      <div class="card inset">
+        ${entry.rows.map(x => `<div class="kv"><span>${esc(accountName(x.accountId))}</span><b class="num">${x.accountId === src ? "留在原帳戶 " : "轉入 "}${money(x.amount)}</b></div>`).join("")}
+        <div class="kv total"><span>留在 ${esc(accountName(src))}</span><b class="num">${money(stay)}</b></div>
+      </div>
+      ${n ? `<p class="small muted">轉帳紀錄在「明細」可以看到，帳戶餘額已經更新。</p>` : `<p class="small muted">方案裡的帳戶就是入帳帳戶，所以錢不用移動，只記下本月已分配。</p>`}
+      <button type="button" class="btn-primary" data-action="close-sheet">好</button>
+    </div>`);
   });
 }
 
