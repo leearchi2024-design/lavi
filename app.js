@@ -672,7 +672,7 @@ function viewAccounts() {
     const hasCard = linkedCards(a).length > 0;
     return `<button class="row" data-action="edit-account" data-id="${a.id}">
       <span class="badge" style="background:${a.color}">${icon("chest")}</span>
-      <span class="row-main"><b>${esc(a.bank)}</b><small><span class="tag">${esc(a.purpose || "未設定用途")}</span></small></span>
+      <span class="row-main"><b>${esc(a.bank)}</b><small>${isStockAcc(a) ? `<span class="tag">股票交割</span> 未投入股票的現金` : `<span class="tag">${esc(a.purpose || "未設定用途")}</span>`}</small></span>
       <span class="row-end"><b class="num">${money(balanceOf(a))}</b>${hasCard ? `<small class="muted num">可用 ${money(availableOf(a))}</small>` : ""}</span>
     </button>`;
   }).join("")}</div>` : `<div class="empty">還沒有銀行帳戶。</div>`;
@@ -1230,13 +1230,22 @@ function deskAccounts() {
     <div class="sec-head"><h2>銀行帳戶</h2><button class="btn-sm" data-action="add-account">＋ 新增帳戶</button></div>
     ${bs.length ? `<div class="table-wrap"><table class="dtable">
       <thead><tr><th>帳戶</th><th>用途</th><th class="right">餘額</th><th class="right">扣掉卡費後可用</th></tr></thead>
-      <tbody>${bs.map(a => `<tr data-action="edit-account" data-id="${a.id}" tabindex="0">
+      <tbody>${bs.filter(a => !isStockAcc(a)).map(a => `<tr data-action="edit-account" data-id="${a.id}" tabindex="0">
         <td><span class="cdot" style="background:${a.color}"></span><b>${esc(a.bank)}</b></td>
         <td>${a.purpose ? `<span class="tag">${esc(a.purpose)}</span>` : `<span class="muted">—</span>`}</td>
         <td class="num right">${money(balanceOf(a))}</td>
         <td class="num right ${availableOf(a) < 0 ? "expense" : "muted"}">${linkedCards(a).length ? money(availableOf(a)) : "—"}</td>
-      </tr>`).join("")}</tbody>
-      <tfoot><tr><td colspan="2">合計</td><td class="num right">${money(bs.reduce((s, a) => s + balanceOf(a), 0))}</td><td class="num right">${money(bs.reduce((s, a) => s + availableOf(a), 0))}</td></tr></tfoot>
+      </tr>`).join("")}
+      ${stockAccount() ? (a => `<tr class="group-row"><td colspan="4">股票交割帳戶 · 只算還沒投入股票的現金</td></tr>
+      <tr data-action="edit-account" data-id="${a.id}" tabindex="0">
+        <td><span class="cdot" style="background:${a.color}"></span><b>${esc(a.bank)}</b></td>
+        <td><span class="tag">股票交割</span>${a.purpose ? ` <span class="tag">${esc(a.purpose)}</span>` : ""}</td>
+        <td class="num right">${money(balanceOf(a))}<br><button class="btn-sm" data-action="fix-cash" data-id="${a.id}">修正金額</button></td>
+        <td class="num right ${availableOf(a) < 0 ? "expense" : "muted"}">${linkedCards(a).length ? money(availableOf(a)) : "—"}</td>
+      </tr>
+      <tr class="info-row" data-action="tab" data-tab="stocks"><td colspan="2">已投入股票（持股成本，不算在可動資金）</td><td class="num right">${money(investedCost())}</td><td class="right"><span class="link">股票頁 ›</span></td></tr>`)(stockAccount()) : ""}
+      </tbody>
+      <tfoot><tr><td colspan="2">可動資金合計</td><td class="num right">${money(bs.reduce((s, a) => s + balanceOf(a), 0))}</td><td class="num right">${money(bs.reduce((s, a) => s + availableOf(a), 0))}</td></tr></tfoot>
     </table></div>` : `<div class="empty">還沒有銀行帳戶。</div>`}
   </section>`;
 
@@ -2935,7 +2944,11 @@ function viewStockAccount() {
   return `<section class="card">
     <div class="sec-head"><h2>交割帳戶</h2><button class="link" data-action="stock-account">設定</button></div>
     <div class="kv"><span><span class="dot" style="background:${acc.color}"></span><b>${esc(acc.bank)}</b>${acc.purpose ? ` <span class="tag">${esc(acc.purpose)}</span>` : ""}</span></div>
-    <div class="stock-total"><small>剩餘資金</small><b class="num ${balanceOf(acc) < 0 ? "expense" : ""}">${money(balanceOf(acc))}</b></div>
+    <div class="duo">
+      <div><small>可動資金（還沒投入股票）</small><b class="num ${balanceOf(acc) < 0 ? "expense" : ""}">${money(balanceOf(acc))}</b></div>
+      <div><small>已投入股票（持股成本）</small><b class="num">${money(investedCost())}</b></div>
+    </div>
+    <button class="btn-sm fix-btn" data-action="fix-cash" data-id="${acc.id}">和券商 App 不一樣？修正可動資金</button>
     <div class="duo">
       <div><small>本月存入</small><b class="num">${money(monthIn)}</b></div>
       <div><small>本月扣款</small><b class="num">${money(monthOut)}</b></div>
@@ -2947,6 +2960,36 @@ function viewStockAccount() {
     ${recent.length ? `<div class="list list-inset">${recent.map(txRow).join("")}</div>
       <button class="link" data-action="stock-account-records">查看全部紀錄 ›</button>` : `<p class="small muted">這個帳戶還沒有紀錄。</p>`}
   </section>`;
+}
+
+function isStockAcc(a) { return !!a && a.id === appSettings.stockAccountId && a.kind !== "card"; }
+function investedCost() { return stocks.reduce((s, st) => s + position(st).cost, 0); }
+
+// 修正可動資金：輸入 App 上的現金餘額，自動調整初始餘額（不會多記一筆收支，報表不受影響）
+function openCashFix(acc) {
+  if (!acc) return;
+  const cur = balanceOf(acc);
+  openSheet(`修正 ${acc.bank} 的金額`, `<form id="cash-form" novalidate>
+    <p class="small muted">${isStockAcc(acc) ? "輸入券商或銀行 App 上的「交割帳戶餘額」，也就是還沒拿去買股票的現金。已經買股票的錢不要算進來，那部分在股票頁看。" : "輸入銀行 App 上現在的餘額。"}</p>
+    <div class="kv"><span class="muted">記帳本目前</span><b class="num">${money(cur)}</b></div>
+    <div class="amount-input"><span>NT$</span><input id="f-cash" type="number" inputmode="decimal" step="any" value="${cur}" aria-label="實際金額"></div>
+    <p class="small" id="f-cash-diff"></p>
+    <p class="small muted">會直接調整這個帳戶的初始餘額，不會多一筆收入或支出，報表不受影響。</p>
+    ${formActions(false, "修正")}
+  </form>`);
+  const diff = () => {
+    const d = (Number($("f-cash").value) || 0) - cur;
+    $("f-cash-diff").textContent = d ? `${d > 0 ? "增加" : "減少"} ${money(Math.abs(d))}` : "金額相同";
+    $("f-cash-diff").className = "small " + (d ? "expense" : "muted");
+  };
+  $("f-cash").oninput = diff;
+  diff();
+  bindSave("cash-form", () => {
+    if ($("f-cash").value === "") return showErr("請輸入金額。");
+    const target = Math.round(Number($("f-cash").value) * 100) / 100;
+    acc.balance = Math.round(((Number(acc.balance) || 0) + target - cur) * 100) / 100;
+    afterChange(`${acc.bank} 已修正為 ${money(target)}`);
+  });
 }
 
 function openStockAccountForm() {
@@ -4405,6 +4448,7 @@ document.addEventListener("click", e => {
     case "ledger-exit": ui.ledger = null; closeSheet(); window.scrollTo(0, 0); render(); break;
     case "open-ledger": enterLedger(id); break;
     case "add-ledger": openLedgerForm(null); break;
+    case "fix-cash": openCashFix(findAccount(id)); break;
     case "desk-cat": ui.filterCat = ui.filterCat === el.dataset.cat ? "" : el.dataset.cat; render(); break;
     case "desk-clear-filter": ui.filterCat = ""; ui.query = ""; ui.filterType = "all"; ui.filterAccount = "all"; render(); break;
     case "edit-ledger": openLedgerForm(findLedger(id)); break;

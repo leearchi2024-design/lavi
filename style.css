@@ -812,3 +812,8 @@ body.desk .card-cc, body.desk .stock-card { gap: 10px; }
   body.desk .tabbar-inner { padding-right: 250px; }
   body.desk .ledger-chip { right: 140px; }
 }
+/* 交割帳戶分組 */
+.dtable tr.group-row td { padding: 14px 10px 6px; font-size: 12px; font-weight: 700; color: var(--muted); border-bottom: 1px solid var(--hair); background: none; }
+.dtable tr.info-row td { color: var(--muted); font-size: 12.5px; background: #fafbfc; }
+.dtable td .btn-sm { margin-top: 4px; }
+.fix-btn { align-self: flex-start; }
