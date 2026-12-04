@@ -4,12 +4,12 @@
 // 沒網路時：用之前存的檔案，App 照樣能打開
 // 更新 App 時，把下面的版本號加 1（例如 v2），舊的備用檔就會被清掉
 // ============================================================
-const CACHE = "bookkeeping-v17";
+const CACHE = "bookkeeping-v18";
 const FILES = [
   "./",
   "./index.html",
-  "./style.css?v=17",
-  "./app.js?v=17",
+  "./style.css?v=18",
+  "./app.js?v=18",
   "./manifest.webmanifest",
   "./icon-192.png",
   "./icon-512.png",

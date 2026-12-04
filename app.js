@@ -1716,9 +1716,9 @@ function openAccountForm(acc, kind) {
     <div class="form-row">
       ${field("用途", `<input id="f-purpose" value="${esc(a.purpose)}" placeholder="例如：生活費" maxlength="20" list="purpose-list">
         <datalist id="purpose-list"><option>生活費</option><option>儲蓄</option><option>旅遊</option><option>投資</option><option>緊急預備金</option></datalist>`)}
-      ${field("初始餘額", `<input id="f-balance" type="number" value="${a.balance}">`)}
+      ${field("目前餘額", `<input id="f-balance" type="number" inputmode="decimal" step="any" value="${acc ? balanceOf(acc) : a.balance}">`)}
     </div>
-    <p class="small muted">初始餘額請填開始記帳那天，存摺上的金額。</p>`;
+    <p class="small muted">填銀行 App 上現在的金額${acc && isStockAcc(acc) ? "（交割帳戶只填還沒買股票的現金）" : ""}。之後跟實際不一樣時，直接改這裡就能校正，不會多記一筆收支，報表不受影響。</p>`;
 
   openSheet(title, `<form id="acc-form" novalidate>
     ${field(isCard ? "卡片名稱" : "銀行名稱", `<input id="f-name" value="${esc(a.bank)}" placeholder="${isCard ? "例如：國泰 CUBE 卡" : "例如：國泰世華"}" maxlength="30">`)}
@@ -1760,7 +1760,10 @@ function openAccountForm(acc, kind) {
       if (!(sd >= 1 && sd <= 31 && dd >= 1 && dd <= 31)) return showErr("結帳日和繳款日請填 1 到 31。");
       extra = { statementDay: sd, dueDay: dd, payAccountId: Number($("f-pay").value), limit: Number($("f-limit").value) || 0, purpose: "信用卡", balance: 0 };
     } else {
-      extra = { purpose: $("f-purpose").value.trim(), balance: Number($("f-balance").value) || 0 };
+      // 填的是「目前餘額」→ 換算回初始餘額（目前餘額 − 所有紀錄的影響）
+      const target = Math.round((Number($("f-balance").value) || 0) * 100) / 100;
+      const effects = acc ? balanceOf(acc) - (Number(acc.balance) || 0) : 0;
+      extra = { purpose: $("f-purpose").value.trim(), balance: Math.round((target - effects) * 100) / 100 };
     }
 
     if (acc) Object.assign(acc, { bank: name, color }, extra);
